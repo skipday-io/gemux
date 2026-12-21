@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tgui_bg_dark">#0C0D10</color>
+    <color name="tgui_surface_dark">#15171C</color>
+    <color name="tgui_accent">#F3F4F6</color>
+</resources>

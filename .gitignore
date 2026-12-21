@@ -1,0 +1,38 @@
+# Gradle & Build outputs
+.gradle/
+build/
+**/build/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Native / CMake / NDK
+.cxx/
+**/.cxx/
+.externalNativeBuild/
+**/.externalNativeBuild/
+obj/
+
+# Local environment & signing
+local.properties
+*.jks
+*.keystore
+!debug.keystore
+
+# IDE & Editors
+.idea/
+*.iml
+.vscode/
+.kotlin/
+captures/
+.navigation/
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.swp
+*~
