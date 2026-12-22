@@ -1,8 +1,40 @@
-# GEMUX — GUI for Termux
+<p align="center">
+  <img width="100%" src="assets/banner.jpg" alt="GEMUX — GUI for Termux" />
+</p>
 
-**GEMUX** (*GUI for Termux*) is a native Android desktop shell and workspace for [Termux](https://termux.dev/), combining an embedded `termux-x11` display server, a native PTY terminal, a high-speed Termux file manager, and an Openbox window manager controller inside a custom Braun-inspired industrial minimalist interface.
+<p align="center">
+  <a href="https://github.com/skipday-io/gemux/releases"><img title="Release" src="https://img.shields.io/github/v/release/skipday-io/gemux?style=for-the-badge&color=22C55E&label=Release" /></a>
+  <a href="LICENSE"><img title="License" src="https://img.shields.io/badge/License-GPL--3.0-E8541A?style=for-the-badge&logo=gnu&logoColor=white" /></a>
+  <a href="#prerequisites--requirements"><img title="Android" src="https://img.shields.io/badge/Android-8.0%2B_(ARM64--v8a)-3DDC84?style=for-the-badge&logo=android&logoColor=white" /></a>
+  <a href="#how-it-works"><img title="Display Server" src="https://img.shields.io/badge/Display-Termux--X11_%2B_Openbox-16181D?style=for-the-badge&logo=linux&logoColor=white" /></a>
+</p>
+<p align="center">
+  <a href="#what-gemux-does"><img title="ZCRYPT Encryption" src="https://img.shields.io/badge/ZCRYPT-AES--256--GCM-E8541A?style=for-the-badge&logo=letsencrypt&logoColor=white" /></a>
+  <a href="#privacy--security"><img title="Zero Root" src="https://img.shields.io/badge/Root-Not_Required-1B7F4C?style=for-the-badge" /></a>
+  <a href="https://github.com/skipday-io/gemux/releases"><img title="Downloads" src="https://img.shields.io/github/downloads/skipday-io/gemux/total?style=for-the-badge&color=16181D&logo=github" /></a>
+  <a href="https://github.com/skipday-io"><img title="Author" src="https://img.shields.io/badge/Author-skipday--io-16181D?style=for-the-badge&logo=github&logoColor=white" /></a>
+</p>
 
-> **Architecture**: `arm64-v8a` · **Min Android**: Android 8.0 (API 26) · **Target SDK**: Android 16 (API 36) · **License**: [GNU GPLv3](LICENSE)
+<p align="center">
+  • <a href="#screenshots">Screenshots</a>
+  • <a href="#what-gemux-does">Features</a>
+  • <a href="#how-it-works">Architecture</a>
+  • <a href="#end-user-setup-guide-starting-from-scratch">Setup</a>
+  • <a href="#privacy--security">Security</a>
+  • <a href="#developer-guide">Build</a>
+  • <a href="https://github.com/skipday-io/gemux/releases">Releases</a>
+  • <a href="LICENSE">License</a>
+  • <a href="https://github.com/skipday-io/gemux/issues">Issues</a> •
+</p>
+
+> **GEMUX** (*GUI for Termux*) is a native Android desktop shell and workspace for [Termux](https://termux.dev/), combining an embedded `termux-x11` display server, a native PTY terminal, a high-speed Termux file manager, and an Openbox window manager controller inside a custom Braun-inspired industrial minimalist interface.
+
+<p align="left">
+  <img src="https://img.shields.io/badge/Android-8.0--16_(API_26--36)-16181D?style=for-the-badge&logo=android&logoColor=3DDC84" alt="Android 8.0 to 16" />
+  <img src="https://img.shields.io/badge/ABI-arm64--v8a-22C55E?style=for-the-badge&logo=arm&logoColor=white" alt="ARM64-v8a" />
+  <img src="https://img.shields.io/badge/IPC-Native_Binder-16181D?style=for-the-badge" alt="Native Binder IPC" />
+  <img src="https://img.shields.io/badge/Telemetry-Zero-E8541A?style=for-the-badge" alt="Zero Telemetry" />
+</p>
 
 ---
 
@@ -18,7 +50,7 @@ GEMUX replaces juggling separate X11 viewers, terminal emulators, and file brows
 
 ---
 
-## Screenshoots
+## Screenshots
 
 | | |
 |:---:|:---:|
