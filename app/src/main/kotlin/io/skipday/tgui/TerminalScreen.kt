@@ -1,5 +1,6 @@
 package io.skipday.tgui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,8 +16,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -30,6 +33,7 @@ import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.CropSquare
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.TextDecrease
 import androidx.compose.material.icons.outlined.TextIncrease
@@ -41,22 +45,31 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -69,6 +82,7 @@ fun TerminalTab(state: TguiState) {
     var showLayoutSheet by remember { mutableStateOf(false) }
     var tabMenuSession by remember { mutableStateOf<TguiTerminalSession?>(null) }
     var canvasMenuSession by remember { mutableStateOf<TguiTerminalSession?>(null) }
+    var clearSelectionTick by remember { mutableIntStateOf(0) }
 
     // Auto-open first terminal session once connected
     LaunchedEffect(state.connected, state.terminalSessions.size) {
@@ -183,6 +197,7 @@ fun TerminalTab(state: TguiState) {
                 state.setTerminalFont(state.terminalFontSp + 1f)
             }
             SmallTermIconBtn(Icons.Outlined.ContentPaste, "Paste") {
+                clearSelectionTick++
                 val clip = clipboard.getText()?.text
                 if (!clip.isNullOrEmpty()) {
                     activeSession?.sendText(clip)
@@ -220,8 +235,9 @@ fun TerminalTab(state: TguiState) {
                     isDark = isDark,
                     isGrid = false,
                     isFocused = true,
+                    clearSelectionTick = clearSelectionTick,
                     onFocus = { state.focusTerminalSession(activeSession.id) },
-                    onLongPress = { canvasMenuSession = activeSession },
+                    onOpenMoreSheet = { canvasMenuSession = activeSession },
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
@@ -252,8 +268,9 @@ fun TerminalTab(state: TguiState) {
                                     isDark = isDark,
                                     isGrid = true,
                                     isFocused = isFocused,
+                                    clearSelectionTick = clearSelectionTick,
                                     onFocus = { state.focusTerminalSession(sess.id) },
-                                    onLongPress = { canvasMenuSession = sess },
+                                    onOpenMoreSheet = { canvasMenuSession = sess },
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 )
                             }
@@ -274,6 +291,7 @@ fun TerminalTab(state: TguiState) {
                 onToggleCtrl = { state.extraKeysCtrlArmed = !state.extraKeysCtrlArmed },
                 onToggleAlt = { state.extraKeysAltArmed = !state.extraKeysAltArmed },
                 onKey = { key ->
+                    clearSelectionTick++
                     val bytes = key.terminalByte
                     val txt = key.terminalText
                     when {
@@ -367,7 +385,7 @@ fun TerminalTab(state: TguiState) {
         }
     }
 
-    // Long-press Canvas Context Menu (Termux actions)
+    // Full Terminal Context Menu Bottom Sheet (opened via "More" in the floating context menu)
     canvasMenuSession?.let { sess ->
         TguiActionSheet(
             title = sess.title.ifBlank { sess.shellName },
@@ -500,11 +518,13 @@ private fun TerminalPane(
     isDark: Boolean,
     isGrid: Boolean,
     isFocused: Boolean,
+    clearSelectionTick: Int,
     onFocus: () -> Unit,
-    onLongPress: () -> Unit,
+    onOpenMoreSheet: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val p = LocalTguiPalette.current
+    val clipboard = LocalClipboardManager.current
     val tick = state.terminalRenderTick
     val borderMod = if (isGrid) {
         Modifier.border(
@@ -513,6 +533,26 @@ private fun TerminalPane(
         )
     } else {
         Modifier
+    }
+
+    var canvasViewRef by remember(session.id) { mutableStateOf<TerminalCanvasView?>(null) }
+    var contextMenuAnchor by remember(session.id) { mutableStateOf<TerminalContextMenuAnchor?>(null) }
+    var selectionActive by remember(session.id) { mutableStateOf(false) }
+
+    LaunchedEffect(isFocused) {
+        if (!isFocused) {
+            canvasViewRef?.clearSelection()
+        }
+    }
+
+    LaunchedEffect(clearSelectionTick) {
+        if (clearSelectionTick > 0) {
+            canvasViewRef?.clearSelection()
+        }
+    }
+
+    BackHandler(enabled = isFocused && (selectionActive || contextMenuAnchor != null)) {
+        canvasViewRef?.clearSelection()
     }
 
     Box(
@@ -537,12 +577,15 @@ private fun TerminalPane(
                         }
                         this.onFontSizeChanged = { sp -> state.setTerminalFont(sp) }
                         this.onTapFocus = onFocus
-                        this.onLongPress = onLongPress
+                        this.onContextMenuChanged = { anchor -> contextMenuAnchor = anchor }
+                        this.onSelectionActiveChanged = { active -> selectionActive = active }
+                        canvasViewRef = this
                     }
                 },
                 update = { view ->
                     @Suppress("UNUSED_EXPRESSION")
                     tick
+                    canvasViewRef = view
                     if (view.session !== session) {
                         view.session = session
                     }
@@ -551,8 +594,39 @@ private fun TerminalPane(
                     view.ctrlArmed = if (isFocused) state.extraKeysCtrlArmed else false
                     view.altArmed = if (isFocused) state.extraKeysAltArmed else false
                     view.onTapFocus = onFocus
-                    view.onLongPress = onLongPress
+                    view.onContextMenuChanged = { anchor -> contextMenuAnchor = anchor }
+                    view.onSelectionActiveChanged = { active -> selectionActive = active }
                     view.invalidate()
+                },
+            )
+        }
+
+        contextMenuAnchor?.let { anchor ->
+            TerminalFloatingContextMenu(
+                anchor = anchor,
+                compact = isGrid,
+                onCopy = {
+                    val text = canvasViewRef?.getSelectedText().orEmpty().ifEmpty { anchor.selectedText }
+                    canvasViewRef?.clearSelection()
+                    if (text.isNotEmpty()) {
+                        clipboard.setText(AnnotatedString(text))
+                        state.showToast("Copied to clipboard")
+                    } else {
+                        state.showToast("Nothing to copy")
+                    }
+                },
+                onPaste = {
+                    canvasViewRef?.clearSelection()
+                    val clip = clipboard.getText()?.text
+                    if (!clip.isNullOrEmpty()) {
+                        session.sendText(clip)
+                    } else {
+                        state.showToast("Clipboard is empty")
+                    }
+                },
+                onMore = {
+                    canvasViewRef?.clearSelection()
+                    onOpenMoreSheet()
                 },
             )
         }
@@ -560,8 +634,135 @@ private fun TerminalPane(
 }
 
 @Composable
+private fun TerminalFloatingContextMenu(
+    anchor: TerminalContextMenuAnchor,
+    compact: Boolean,
+    onCopy: () -> Unit,
+    onPaste: () -> Unit,
+    onMore: () -> Unit,
+) {
+    val p = LocalTguiPalette.current
+    val density = LocalDensity.current
+    var barSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val marginPx = with(density) { 8.dp.roundToPx() }
+    val gapAbovePx = with(density) { 10.dp.roundToPx() }
+    val gapBelowSelectionPx = with(density) { 26.dp.roundToPx() }
+    val gapBelowPointPx = with(density) { 10.dp.roundToPx() }
+
+    val offset = remember(anchor, barSize) {
+        if (barSize.width == 0 || barSize.height == 0) {
+            IntOffset(marginPx, marginPx)
+        } else {
+            val maxX = (anchor.viewWidthPx - barSize.width - marginPx).coerceAtLeast(marginPx)
+            val idealX = ((anchor.leftPx + anchor.rightPx) * 0.5f - barSize.width * 0.5f).roundToInt()
+            val x = idealX.coerceIn(marginPx, maxX)
+
+            val maxY = (anchor.viewHeightPx - barSize.height - marginPx).coerceAtLeast(marginPx)
+            val aboveY = (anchor.topPx - barSize.height - gapAbovePx).roundToInt()
+            val belowGap = if (anchor.hasSelection) gapBelowSelectionPx else gapBelowPointPx
+            val belowY = (anchor.bottomPx + belowGap).roundToInt()
+
+            val y = when {
+                aboveY >= marginPx -> aboveY
+                belowY <= maxY -> belowY
+                else -> marginPx
+            }.coerceIn(marginPx, maxY)
+            IntOffset(x, y)
+        }
+    }
+
+    val dividerHeight = if (compact) 20.dp else 22.dp
+
+    Row(
+        modifier = Modifier
+            .offset { offset }
+            .onSizeChanged { barSize = it }
+            .alpha(if (barSize.width > 0) 1f else 0f)
+            .shadow(elevation = 8.dp, shape = TguiCorner)
+            .clip(TguiCorner)
+            .background(p.surfaceElevated)
+            .border(1.dp, p.borderStrong, TguiCorner),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (anchor.hasSelection) {
+            FloatingContextAction(
+                icon = Icons.Outlined.ContentCopy,
+                label = "Copy",
+                accent = true,
+                compact = compact,
+                onClick = onCopy,
+            )
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(dividerHeight)
+                    .background(p.border),
+            )
+        }
+        FloatingContextAction(
+            icon = Icons.Outlined.ContentPaste,
+            label = "Paste",
+            accent = false,
+            compact = compact,
+            onClick = onPaste,
+        )
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(dividerHeight)
+                .background(p.border),
+        )
+        FloatingContextAction(
+            icon = Icons.Outlined.MoreHoriz,
+            label = "More",
+            accent = false,
+            compact = compact,
+            onClick = onMore,
+        )
+    }
+}
+
+@Composable
+private fun FloatingContextAction(
+    icon: ImageVector,
+    label: String,
+    accent: Boolean,
+    compact: Boolean,
+    onClick: () -> Unit,
+) {
+    val p = LocalTguiPalette.current
+    Row(
+        modifier = Modifier
+            .clickable(onClick = onClick)
+            .padding(
+                horizontal = if (compact) 8.dp else 11.dp,
+                vertical = if (compact) 7.dp else 9.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            modifier = Modifier.size(if (compact) 12.dp else 14.dp),
+            tint = if (accent) p.accent else p.ink,
+        )
+        Text(
+            text = label.uppercase(),
+            fontFamily = JetBrainsMonoFont,
+            fontSize = if (compact) 9.5.sp else 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.6.sp,
+            color = p.ink,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 private fun SmallTermIconBtn(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     desc: String,
     active: Boolean = false,
     onClick: () -> Unit,

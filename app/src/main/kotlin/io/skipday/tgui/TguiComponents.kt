@@ -956,25 +956,47 @@ enum class TguiExtraKey(
     val terminalByte: Byte? = null,
     val androidKeyCode: Int = 0,
     val ctrlKey: Boolean = false,
+    val isSymbol: Boolean = false,
 ) {
     ESC("ESC", terminalByte = 0x1b, androidKeyCode = android.view.KeyEvent.KEYCODE_ESCAPE),
-    TAB("TAB", terminalByte = 0x09, androidKeyCode = android.view.KeyEvent.KEYCODE_TAB),
+    TAB("↹", terminalByte = 0x09, androidKeyCode = android.view.KeyEvent.KEYCODE_TAB, isSymbol = true),
     CTRL("CTRL", isModifier = true),
     ALT("ALT", isModifier = true),
     CTRL_C("^C", terminalByte = 0x03, androidKeyCode = android.view.KeyEvent.KEYCODE_C, ctrlKey = true),
-    LEFT("←", terminalText = "\u001b[D", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_LEFT),
-    DOWN("↓", terminalText = "\u001b[B", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_DOWN),
-    UP("↑", terminalText = "\u001b[A", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_UP),
-    RIGHT("→", terminalText = "\u001b[C", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_RIGHT),
-    SLASH("/", terminalText = "/"),
-    PIPE("|", terminalText = "|"),
-    DASH("-", terminalText = "-"),
-    TILDE("~", terminalText = "~"),
+    LEFT("←", terminalText = "\u001b[D", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_LEFT, isSymbol = true),
+    DOWN("↓", terminalText = "\u001b[B", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_DOWN, isSymbol = true),
+    UP("↑", terminalText = "\u001b[A", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_UP, isSymbol = true),
+    RIGHT("→", terminalText = "\u001b[C", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_RIGHT, isSymbol = true),
+    SLASH("/", terminalText = "/", isSymbol = true),
+    PIPE("|", terminalText = "|", isSymbol = true),
+    DASH("—", terminalText = "-", isSymbol = true),
+    TILDE("~", terminalText = "~", isSymbol = true),
     HOME("HOME", terminalText = "\u001b[H", androidKeyCode = android.view.KeyEvent.KEYCODE_MOVE_HOME),
     END("END", terminalText = "\u001b[F", androidKeyCode = android.view.KeyEvent.KEYCODE_MOVE_END),
     PGUP("PGUP", terminalText = "\u001b[5~", androidKeyCode = android.view.KeyEvent.KEYCODE_PAGE_UP),
     PGDN("PGDN", terminalText = "\u001b[6~", androidKeyCode = android.view.KeyEvent.KEYCODE_PAGE_DOWN),
 }
+
+private val TguiExtraKeyRows = listOf(
+    listOf(
+        TguiExtraKey.ESC,
+        TguiExtraKey.SLASH,
+        TguiExtraKey.DASH,
+        TguiExtraKey.HOME,
+        TguiExtraKey.UP,
+        TguiExtraKey.END,
+        TguiExtraKey.PGUP,
+    ),
+    listOf(
+        TguiExtraKey.TAB,
+        TguiExtraKey.CTRL,
+        TguiExtraKey.ALT,
+        TguiExtraKey.LEFT,
+        TguiExtraKey.DOWN,
+        TguiExtraKey.RIGHT,
+        TguiExtraKey.PGDN,
+    ),
+)
 
 @Composable
 fun TguiExtraKeysBar(
@@ -988,42 +1010,51 @@ fun TguiExtraKeysBar(
     val p = LocalTguiPalette.current
     Column(modifier = modifier.fillMaxWidth().background(p.surface)) {
         Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border))
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 6.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            TguiExtraKey.entries.forEach { key ->
-                val active = when (key) {
-                    TguiExtraKey.CTRL -> ctrlArmed
-                    TguiExtraKey.ALT -> altArmed
-                    else -> false
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(TguiCornerTight)
-                        .background(if (active) p.accent else p.surfaceSubtle)
-                        .border(1.dp, if (active) p.accent else p.border, TguiCornerTight)
-                        .clickable {
-                            when (key) {
-                                TguiExtraKey.CTRL -> onToggleCtrl()
-                                TguiExtraKey.ALT -> onToggleAlt()
-                                else -> onKey(key)
-                            }
-                        }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center,
+            TguiExtraKeyRows.forEach { rowKeys ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = key.label,
-                        fontFamily = JetBrainsMonoFont,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (active) p.onAccent else p.ink,
-                    )
+                    rowKeys.forEach { key ->
+                        val active = when (key) {
+                            TguiExtraKey.CTRL -> ctrlArmed
+                            TguiExtraKey.ALT -> altArmed
+                            else -> false
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .clip(TguiCornerTight)
+                                .background(if (active) p.accent else p.surfaceSubtle)
+                                .border(1.dp, if (active) p.accent else p.border, TguiCornerTight)
+                                .clickable {
+                                    when (key) {
+                                        TguiExtraKey.CTRL -> onToggleCtrl()
+                                        TguiExtraKey.ALT -> onToggleAlt()
+                                        else -> onKey(key)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = key.label,
+                                fontFamily = JetBrainsMonoFont,
+                                fontSize = if (key.isSymbol) 13.sp else 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (active) p.onAccent else p.ink,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
                 }
             }
         }

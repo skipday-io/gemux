@@ -4,34 +4,70 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PointF
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.InputType
 import android.util.TypedValue
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import androidx.core.content.res.ResourcesCompat
 import com.termux.terminal.KeyHandler
+import com.termux.terminal.TerminalBuffer
+import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TextStyle
 import com.termux.terminal.WcWidth
+import kotlin.math.abs
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+
+data class TerminalContextMenuAnchor(
+    val hasSelection: Boolean,
+    val selectedText: String,
+    val leftPx: Float,
+    val topPx: Float,
+    val rightPx: Float,
+    val bottomPx: Float,
+    val viewWidthPx: Int,
+    val viewHeightPx: Int,
+)
 
 class TerminalCanvasView(context: Context) : View(context) {
 
+    private data class CellPos(val col: Int, val row: Int) : Comparable<CellPos> {
+        override fun compareTo(other: CellPos): Int =
+            if (row != other.row) row.compareTo(other.row) else col.compareTo(other.col)
+    }
+
+    private enum class DragMode {
+        NONE,
+        LONG_PRESS_SWEEP,
+        HANDLE_START,
+        HANDLE_END,
+    }
+
     var session: TguiTerminalSession? = null
         set(value) {
-            field = value
-            topRow = 0
-            updateSizeIfReady()
-            invalidate()
+            if (field !== value) {
+                field = value
+                topRow = 0
+                clearSelection()
+                updateSizeIfReady()
+                invalidate()
+            }
         }
 
     var darkTheme: Boolean = true
@@ -50,6 +86,9 @@ class TerminalCanvasView(context: Context) : View(context) {
                 updatePaintMetrics()
                 updateSizeIfReady()
                 invalidate()
+                if (selectionActive || emptyMenuPoint != null) {
+                    post { notifyContextMenu(hide = false) }
+                }
             }
         }
 
@@ -57,11 +96,40 @@ class TerminalCanvasView(context: Context) : View(context) {
     var altArmed: Boolean = false
     var onModifierConsumed: (() -> Unit)? = null
     var onFontSizeChanged: ((Float) -> Unit)? = null
-    var onLongPress: (() -> Unit)? = null
     var onTapFocus: (() -> Unit)? = null
+    var onContextMenuChanged: ((TerminalContextMenuAnchor?) -> Unit)? = null
+    var onSelectionActiveChanged: ((Boolean) -> Unit)? = null
 
     private var topRow: Int = 0
     private var scrollRemainder: Float = 0f
+
+    // Text selection & context menu state
+    private var selectionActive: Boolean = false
+    private var selStart: CellPos = CellPos(0, 0)
+    private var selEnd: CellPos = CellPos(0, 0)
+    private var emptyMenuPoint: PointF? = null
+
+    private var dragMode: DragMode = DragMode.NONE
+    private var handlePivot: CellPos = CellPos(0, 0)
+    private var handleTouchOffsetX: Float = 0f
+    private var handleTouchOffsetY: Float = 0f
+    private var sweepAnchorStart: CellPos = CellPos(0, 0)
+    private var sweepAnchorEnd: CellPos = CellPos(0, 0)
+    private var sweepOriginX: Float = 0f
+    private var sweepOriginY: Float = 0f
+    private var sweepMoved: Boolean = false
+    private var lastTouchX: Float = 0f
+    private var lastTouchY: Float = 0f
+
+    // Drawn handle centers for accurate hit-testing
+    private var startHandleVisible: Boolean = false
+    private var endHandleVisible: Boolean = false
+    private val startHandleCenter = PointF()
+    private val endHandleCenter = PointF()
+
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val density = resources.displayMetrics.density
+    private fun dp(value: Float): Float = value * density
 
     private val regularTypeface: Typeface =
         ResourcesCompat.getFont(context, R.font.jetbrains_mono_nf_regular) ?: Typeface.MONOSPACE
@@ -77,6 +145,15 @@ class TerminalCanvasView(context: Context) : View(context) {
     private val bgPaint = Paint()
     private val cursorPaint = Paint()
     private val decoPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val selectionFillPaint = Paint()
+    private val handleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val handleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val handlePath = Path()
+    private val handleRect = RectF()
+    private val startHandleRadii = FloatArray(8)
+    private val endHandleRadii = FloatArray(8)
 
     private var cellWidth: Float = 18f
     private var cellHeight: Float = 36f
@@ -98,8 +175,31 @@ class TerminalCanvasView(context: Context) : View(context) {
         0xFF218BFF.toInt(), 0xFFA475F9.toInt(), 0xFF3192AA.toInt(), 0xFF24292F.toInt(),
     )
 
+    // Auto-scroll while dragging a selection handle or sweeping near top/bottom edge
+    private var autoScrollDirection: Int = 0
+    private val autoScrollRunnable = object : Runnable {
+        override fun run() {
+            if (dragMode == DragMode.NONE || autoScrollDirection == 0) return
+            val s = session ?: return
+            val maxTranscript = synchronized(s.lock) { s.emulator.screen.activeTranscriptRows }
+            val nextTop = (topRow + autoScrollDirection).coerceIn(-maxTranscript, 0)
+            if (nextTop != topRow) {
+                topRow = nextTop
+                applyDragPosition(lastTouchX, lastTouchY)
+                invalidate()
+                postDelayed(this, 45L)
+            } else {
+                autoScrollDirection = 0
+            }
+        }
+    }
+
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onSingleTapUp(e: MotionEvent): Boolean {
+            if (selectionActive || emptyMenuPoint != null) {
+                clearSelection()
+                return true
+            }
             onTapFocus?.invoke()
             requestFocus()
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -109,8 +209,36 @@ class TerminalCanvasView(context: Context) : View(context) {
 
         override fun onLongPress(e: MotionEvent) {
             onTapFocus?.invoke()
-            performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-            onLongPress?.invoke()
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            val s = session ?: return
+            val bounds = synchronized(s.lock) {
+                val emu = s.emulator
+                val cell = pixelToCell(e.x, e.y, emu)
+                findWordBoundsAt(emu, cell.col, cell.row)
+            }
+            if (bounds != null) {
+                selectionActive = true
+                emptyMenuPoint = null
+                selStart = bounds.first
+                selEnd = bounds.second
+                sweepAnchorStart = bounds.first
+                sweepAnchorEnd = bounds.second
+                sweepOriginX = e.x
+                sweepOriginY = e.y
+                sweepMoved = false
+                dragMode = DragMode.LONG_PRESS_SWEEP
+                parent?.requestDisallowInterceptTouchEvent(true)
+                onSelectionActiveChanged?.invoke(true)
+                invalidate()
+                notifyContextMenu(hide = false)
+            } else {
+                selectionActive = false
+                dragMode = DragMode.NONE
+                emptyMenuPoint = PointF(e.x, e.y)
+                onSelectionActiveChanged?.invoke(true)
+                invalidate()
+                notifyContextMenu(hide = false)
+            }
         }
 
         override fun onScroll(
@@ -120,6 +248,11 @@ class TerminalCanvasView(context: Context) : View(context) {
             distanceY: Float,
         ): Boolean {
             val s = session ?: return false
+            if (emptyMenuPoint != null) {
+                emptyMenuPoint = null
+                onSelectionActiveChanged?.invoke(false)
+                notifyContextMenu(hide = true)
+            }
             scrollRemainder += distanceY
             val rowDelta = (scrollRemainder / cellHeight).toInt()
             if (rowDelta != 0) {
@@ -127,6 +260,9 @@ class TerminalCanvasView(context: Context) : View(context) {
                 val maxTranscript = synchronized(s.lock) { s.emulator.screen.activeTranscriptRows }
                 topRow = (topRow + rowDelta).coerceIn(-maxTranscript, 0)
                 invalidate()
+                if (selectionActive) {
+                    notifyContextMenu(hide = false)
+                }
             }
             return true
         }
@@ -135,7 +271,12 @@ class TerminalCanvasView(context: Context) : View(context) {
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             val next = (fontSizeSp * detector.scaleFactor).coerceIn(9f, 24f)
-            if (kotlin.math.abs(next - fontSizeSp) >= 0.25f) {
+            if (abs(next - fontSizeSp) >= 0.25f) {
+                if (emptyMenuPoint != null) {
+                    emptyMenuPoint = null
+                    if (!selectionActive) onSelectionActiveChanged?.invoke(false)
+                    notifyContextMenu(hide = true)
+                }
                 fontSizeSp = next
                 onFontSizeChanged?.invoke(next)
             }
@@ -147,6 +288,121 @@ class TerminalCanvasView(context: Context) : View(context) {
         isFocusable = true
         isFocusableInTouchMode = true
         updatePaintMetrics()
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        stopAutoScroll()
+    }
+
+    fun clearSelection() {
+        val hadAny = selectionActive || emptyMenuPoint != null || dragMode != DragMode.NONE
+        stopAutoScroll()
+        selectionActive = false
+        emptyMenuPoint = null
+        dragMode = DragMode.NONE
+        startHandleVisible = false
+        endHandleVisible = false
+        parent?.requestDisallowInterceptTouchEvent(false)
+        if (hadAny) {
+            onSelectionActiveChanged?.invoke(false)
+            onContextMenuChanged?.invoke(null)
+            invalidate()
+        }
+    }
+
+    fun getSelectedText(): String {
+        if (!selectionActive) return ""
+        val s = session ?: return ""
+        return synchronized(s.lock) {
+            val emu = s.emulator
+            val screen = emu.screen
+            val minRow = -screen.activeTranscriptRows
+            val maxRow = emu.mRows - 1
+            val y1 = selStart.row.coerceIn(minRow, maxRow)
+            val y2 = selEnd.row.coerceIn(minRow, maxRow)
+            val x1 = selStart.col.coerceIn(0, emu.mColumns - 1)
+            val x2 = selEnd.col.coerceIn(0, emu.mColumns - 1)
+            screen.getSelectedText(x1, y1, x2, y2, true, false) ?: ""
+        }
+    }
+
+    private fun notifyContextMenu(hide: Boolean) {
+        if (hide) {
+            onContextMenuChanged?.invoke(null)
+            return
+        }
+        val pt = emptyMenuPoint
+        if (!selectionActive && pt != null) {
+            onContextMenuChanged?.invoke(
+                TerminalContextMenuAnchor(
+                    hasSelection = false,
+                    selectedText = "",
+                    leftPx = pt.x,
+                    topPx = pt.y,
+                    rightPx = pt.x,
+                    bottomPx = pt.y,
+                    viewWidthPx = width,
+                    viewHeightPx = height,
+                ),
+            )
+            return
+        }
+        if (!selectionActive) {
+            onContextMenuChanged?.invoke(null)
+            return
+        }
+        val s = session ?: run {
+            onContextMenuChanged?.invoke(null)
+            return
+        }
+        val anchor = synchronized(s.lock) {
+            val emu = s.emulator
+            val rows = emu.mRows
+            val cols = emu.mColumns
+            val visMinRow = topRow
+            val visMaxRow = topRow + rows - 1
+            if (selEnd.row < visMinRow || selStart.row > visMaxRow) {
+                null
+            } else {
+                val clampedStartRow = max(selStart.row, visMinRow)
+                val clampedEndRow = min(selEnd.row, visMaxRow)
+                val padL = paddingLeft.toFloat()
+                val padT = paddingTop.toFloat()
+                val topPx = padT + (clampedStartRow - topRow) * cellHeight
+                val bottomPx = padT + (clampedEndRow - topRow + 1) * cellHeight
+                val leftPx: Float
+                val rightPx: Float
+                if (selStart.row == selEnd.row) {
+                    leftPx = padL + selStart.col * cellWidth
+                    rightPx = padL + (selEnd.col + 1) * cellWidth
+                } else {
+                    leftPx = padL
+                    rightPx = (width - paddingRight).toFloat().coerceAtLeast(padL + cellWidth)
+                }
+                val minRow = -emu.screen.activeTranscriptRows
+                val maxRow = rows - 1
+                val text = emu.screen.getSelectedText(
+                    selStart.col.coerceIn(0, cols - 1),
+                    selStart.row.coerceIn(minRow, maxRow),
+                    selEnd.col.coerceIn(0, cols - 1),
+                    selEnd.row.coerceIn(minRow, maxRow),
+                    true,
+                    false,
+                ) ?: ""
+                TerminalContextMenuAnchor(
+                    hasSelection = true,
+                    selectedText = text,
+                    leftPx = leftPx,
+                    topPx = topPx,
+                    rightPx = rightPx,
+                    bottomPx = bottomPx,
+                    viewWidthPx = width,
+                    viewHeightPx = height,
+                )
+            }
+        }
+        onContextMenuChanged?.invoke(anchor)
     }
 
     private fun updatePaintMetrics() {
@@ -173,10 +429,256 @@ class TerminalCanvasView(context: Context) : View(context) {
         val cols = max(20, floor(availW / cellWidth).toInt())
         val rows = max(6, floor(availH / cellHeight).toInt())
         s.resize(cols, rows, cellWidth.roundToInt(), cellHeight.roundToInt())
+        if (selectionActive) {
+            synchronized(s.lock) {
+                val emu = s.emulator
+                val minRow = -emu.screen.activeTranscriptRows
+                val maxRow = emu.mRows - 1
+                val maxCol = emu.mColumns - 1
+                selStart = CellPos(selStart.col.coerceIn(0, maxCol), selStart.row.coerceIn(minRow, maxRow))
+                selEnd = CellPos(selEnd.col.coerceIn(0, maxCol), selEnd.row.coerceIn(minRow, maxRow))
+                if (selEnd < selStart) {
+                    val tmp = selStart
+                    selStart = selEnd
+                    selEnd = tmp
+                }
+            }
+            post { notifyContextMenu(hide = false) }
+        }
+    }
+
+    private fun pixelToCell(x: Float, y: Float, emu: TerminalEmulator): CellPos {
+        val cols = emu.mColumns
+        val rows = emu.mRows
+        val maxTranscript = emu.screen.activeTranscriptRows
+        val col = floor((x - paddingLeft) / cellWidth).toInt().coerceIn(0, cols - 1)
+        val visRow = floor((y - paddingTop) / cellHeight).toInt().coerceIn(0, rows - 1)
+        val extRow = (visRow + topRow).coerceIn(-maxTranscript, rows - 1)
+        return CellPos(col, extRow)
+    }
+
+    private fun isBlankCp(cp: Int): Boolean = cp == ' '.code || cp == 0 || cp == '\t'.code
+
+    private fun readRowCodePoints(screen: TerminalBuffer, extRow: Int, cols: Int, screenRows: Int): IntArray {
+        val result = IntArray(cols) { ' '.code }
+        if (extRow < -screen.activeTranscriptRows || extRow >= screenRows) return result
+        val lineObj = screen.allocateFullLineIfNecessary(screen.externalToInternalRow(extRow))
+        val chars = lineObj.mText
+        val spaceUsed = lineObj.spaceUsed
+        var col = 0
+        var idx = 0
+        while (col < cols && idx < spaceUsed) {
+            val ch = chars[idx]
+            val cp = if (Character.isHighSurrogate(ch) && idx + 1 < spaceUsed) {
+                idx += 2
+                Character.toCodePoint(ch, chars[idx - 1])
+            } else {
+                idx += 1
+                ch.code
+            }
+            val w = WcWidth.width(cp)
+            if (w <= 0) continue
+            result[col] = cp
+            if (w == 2 && col + 1 < cols) {
+                result[col + 1] = cp
+            }
+            col += w
+        }
+        return result
+    }
+
+    private fun findWordBoundsAt(emu: TerminalEmulator, col: Int, row: Int): Pair<CellPos, CellPos>? {
+        val screen = emu.screen
+        val cols = emu.mColumns
+        val rows = emu.mRows
+        val minRow = -screen.activeTranscriptRows
+
+        val rowCps = readRowCodePoints(screen, row, cols, rows)
+        if (col !in 0 until cols || isBlankCp(rowCps[col])) return null
+
+        var startRow = row
+        var startCol = col
+        var curCps = rowCps
+        while (startCol > 0 && !isBlankCp(curCps[startCol - 1])) {
+            startCol--
+        }
+        // Follow wrapped line backwards if token touches column 0
+        while (startCol == 0 && startRow > minRow && screen.getLineWrap(startRow - 1)) {
+            val prevCps = readRowCodePoints(screen, startRow - 1, cols, rows)
+            if (isBlankCp(prevCps[cols - 1])) break
+            startRow--
+            curCps = prevCps
+            startCol = cols - 1
+            while (startCol > 0 && !isBlankCp(curCps[startCol - 1])) {
+                startCol--
+            }
+        }
+
+        var endRow = row
+        var endCol = col
+        curCps = rowCps
+        while (endCol < cols - 1 && !isBlankCp(curCps[endCol + 1])) {
+            endCol++
+        }
+        // Follow wrapped line forwards if token touches last column
+        while (endCol == cols - 1 && endRow < rows - 1 && screen.getLineWrap(endRow)) {
+            val nextCps = readRowCodePoints(screen, endRow + 1, cols, rows)
+            if (isBlankCp(nextCps[0])) break
+            endRow++
+            curCps = nextCps
+            endCol = 0
+            while (endCol < cols - 1 && !isBlankCp(curCps[endCol + 1])) {
+                endCol++
+            }
+        }
+
+        // Trim outer wrapper punctuation (quotes, brackets, trailing commas/colons) when user pressed inside
+        val clicked = CellPos(col, row)
+        var start = CellPos(startCol, startRow)
+        var end = CellPos(endCol, endRow)
+
+        val startRowCps = if (start.row == row) rowCps else readRowCodePoints(screen, start.row, cols, rows)
+        while (start < clicked && start.col < cols - 1 && startRowCps[start.col] in LEADING_TRIM_CPS) {
+            start = CellPos(start.col + 1, start.row)
+        }
+
+        val endRowCps = if (end.row == row) rowCps else readRowCodePoints(screen, end.row, cols, rows)
+        while (end > clicked && end.col > 0 && endRowCps[end.col] in TRAILING_TRIM_CPS) {
+            end = CellPos(end.col - 1, end.row)
+        }
+
+        return start to end
+    }
+
+    private fun hitTestHandle(x: Float, y: Float): DragMode {
+        if (!selectionActive) return DragMode.NONE
+        val hitRadius = dp(28f)
+        val startDist = if (startHandleVisible) hypot(x - startHandleCenter.x, y - startHandleCenter.y) else Float.MAX_VALUE
+        val endDist = if (endHandleVisible) hypot(x - endHandleCenter.x, y - endHandleCenter.y) else Float.MAX_VALUE
+        val minDist = min(startDist, endDist)
+        if (minDist > hitRadius) return DragMode.NONE
+        return if (startDist <= endDist) DragMode.HANDLE_START else DragMode.HANDLE_END
+    }
+
+    private fun applyDragPosition(x: Float, y: Float) {
+        val s = session ?: return
+        val cell = synchronized(s.lock) {
+            val emu = s.emulator
+            when (dragMode) {
+                DragMode.HANDLE_START, DragMode.HANDLE_END ->
+                    pixelToCell(x + handleTouchOffsetX, y + handleTouchOffsetY, emu)
+                DragMode.LONG_PRESS_SWEEP ->
+                    pixelToCell(x, y, emu)
+                DragMode.NONE -> return
+            }
+        }
+        when (dragMode) {
+            DragMode.HANDLE_START, DragMode.HANDLE_END -> {
+                if (cell < handlePivot) {
+                    selStart = cell
+                    selEnd = handlePivot
+                } else {
+                    selStart = handlePivot
+                    selEnd = cell
+                }
+            }
+            DragMode.LONG_PRESS_SWEEP -> {
+                if (cell < sweepAnchorStart) {
+                    selStart = cell
+                    selEnd = sweepAnchorEnd
+                } else if (cell > sweepAnchorEnd) {
+                    selStart = sweepAnchorStart
+                    selEnd = cell
+                } else {
+                    selStart = sweepAnchorStart
+                    selEnd = sweepAnchorEnd
+                }
+            }
+            DragMode.NONE -> Unit
+        }
+    }
+
+    private fun updateAutoScroll(y: Float) {
+        val edgeZone = dp(36f)
+        val dir = when {
+            y < edgeZone -> -1
+            y > height - edgeZone -> 1
+            else -> 0
+        }
+        if (dir != autoScrollDirection) {
+            removeCallbacks(autoScrollRunnable)
+            autoScrollDirection = dir
+            if (dir != 0) {
+                postDelayed(autoScrollRunnable, 60L)
+            }
+        }
+    }
+
+    private fun stopAutoScroll() {
+        autoScrollDirection = 0
+        removeCallbacks(autoScrollRunnable)
     }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        lastTouchX = event.x
+        lastTouchY = event.y
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                stopAutoScroll()
+                if (selectionActive) {
+                    val hit = hitTestHandle(event.x, event.y)
+                    if (hit != DragMode.NONE) {
+                        dragMode = hit
+                        val targetCell = if (hit == DragMode.HANDLE_START) selStart else selEnd
+                        handlePivot = if (hit == DragMode.HANDLE_START) selEnd else selStart
+                        val anchorX = paddingLeft + (targetCell.col + 0.5f) * cellWidth
+                        val anchorY = paddingTop + (targetCell.row - topRow + 0.5f) * cellHeight
+                        handleTouchOffsetX = anchorX - event.x
+                        handleTouchOffsetY = anchorY - event.y
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        notifyContextMenu(hide = true)
+                        invalidate()
+                        return true
+                    }
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (dragMode == DragMode.HANDLE_START || dragMode == DragMode.HANDLE_END) {
+                    applyDragPosition(event.x, event.y)
+                    updateAutoScroll(event.y)
+                    invalidate()
+                    return true
+                }
+                if (dragMode == DragMode.LONG_PRESS_SWEEP) {
+                    if (!sweepMoved && hypot(event.x - sweepOriginX, event.y - sweepOriginY) > touchSlop) {
+                        sweepMoved = true
+                        notifyContextMenu(hide = true)
+                    }
+                    if (sweepMoved) {
+                        applyDragPosition(event.x, event.y)
+                        updateAutoScroll(event.y)
+                        invalidate()
+                    }
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                stopAutoScroll()
+                if (dragMode != DragMode.NONE) {
+                    dragMode = DragMode.NONE
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    invalidate()
+                    if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        notifyContextMenu(hide = false)
+                    }
+                    return true
+                }
+            }
+        }
+
         scaleDetector.onTouchEvent(event)
         if (!scaleDetector.isInProgress) {
             gestureDetector.onTouchEvent(event)
@@ -200,6 +702,7 @@ class TerminalCanvasView(context: Context) : View(context) {
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                clearSelection()
                 val count = max(1, beforeLength)
                 repeat(count) { session?.sendBytes(byteArrayOf(0x7f)) }
                 topRow = 0
@@ -214,6 +717,7 @@ class TerminalCanvasView(context: Context) : View(context) {
 
     private fun sendTypedText(text: String) {
         val s = session ?: return
+        clearSelection()
         topRow = 0
         if (ctrlArmed || altArmed) {
             for (ch in text) {
@@ -249,6 +753,7 @@ class TerminalCanvasView(context: Context) : View(context) {
         val s = session ?: return super.onKeyDown(keyCode, event)
         if (keyCode == KeyEvent.KEYCODE_BACK) return super.onKeyDown(keyCode, event)
 
+        clearSelection()
         topRow = 0
         val ctrl = event.isCtrlPressed || ctrlArmed
         val alt = event.isAltPressed || altArmed
@@ -291,20 +796,104 @@ class TerminalCanvasView(context: Context) : View(context) {
         }
     }
 
+    private fun drawSelectionHandle(
+        canvas: Canvas,
+        isStart: Boolean,
+        tipX: Float,
+        yTop: Float,
+        yBottom: Float,
+        accentColor: Int,
+        bgColor: Int,
+    ) {
+        val stemW = dp(2f)
+        val knobSize = dp(18f)
+        val radius = knobSize * 0.5f
+        val sharpCorner = dp(2f)
+
+        // Vertical pin stem spanning the selected cell height
+        handleFillPaint.color = accentColor
+        canvas.drawRect(tipX - stemW * 0.5f, yTop, tipX + stemW * 0.5f, yBottom, handleFillPaint)
+
+        // Asymmetric Braun teardrop knob clamped inside view bounds so edge columns stay grabbable
+        val rawKnobLeft = if (isStart) {
+            tipX + stemW * 0.5f - knobSize
+        } else {
+            tipX - stemW * 0.5f
+        }
+        val margin = dp(2f)
+        val maxLeft = (width - knobSize - margin).coerceAtLeast(margin)
+        val knobLeft = rawKnobLeft.coerceIn(margin, maxLeft)
+        val maxTop = (height - knobSize - margin).coerceAtLeast(margin)
+        val knobTop = yBottom.coerceAtMost(maxTop)
+
+        handleRect.set(knobLeft, knobTop, knobLeft + knobSize, knobTop + knobSize)
+        val radii = if (isStart) {
+            startHandleRadii[0] = radius
+            startHandleRadii[1] = radius
+            startHandleRadii[2] = sharpCorner
+            startHandleRadii[3] = sharpCorner
+            startHandleRadii[4] = radius
+            startHandleRadii[5] = radius
+            startHandleRadii[6] = radius
+            startHandleRadii[7] = radius
+            startHandleRadii
+        } else {
+            endHandleRadii[0] = sharpCorner
+            endHandleRadii[1] = sharpCorner
+            endHandleRadii[2] = radius
+            endHandleRadii[3] = radius
+            endHandleRadii[4] = radius
+            endHandleRadii[5] = radius
+            endHandleRadii[6] = radius
+            endHandleRadii[7] = radius
+            endHandleRadii
+        }
+
+        handlePath.reset()
+        handlePath.addRoundRect(handleRect, radii, Path.Direction.CW)
+
+        handleStrokePaint.color = bgColor
+        handleStrokePaint.strokeWidth = dp(2f)
+        canvas.drawPath(handlePath, handleStrokePaint)
+        canvas.drawPath(handlePath, handleFillPaint)
+
+        // Subtle center tactile dot
+        val cx = knobLeft + radius
+        val cy = knobTop + radius
+        handleFillPaint.color = (bgColor and 0x00FFFFFF) or 0x99000000.toInt()
+        canvas.drawCircle(cx, cy, dp(2f), handleFillPaint)
+
+        if (isStart) {
+            startHandleVisible = true
+            startHandleCenter.set(cx, cy)
+        } else {
+            endHandleVisible = true
+            endHandleCenter.set(cx, cy)
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val defaultBg = if (darkTheme) 0xFF0C0D10.toInt() else 0xFFF8F9FA.toInt()
         val defaultFg = if (darkTheme) 0xFFE6EDF3.toInt() else 0xFF14171D.toInt()
         val cursorColor = if (darkTheme) 0xFF22C55E.toInt() else 0xFF16A34A.toInt()
+        val accentColor = if (darkTheme) 0xFFFF6B2B.toInt() else 0xFFE85A1B.toInt()
+        val selectionColor = if (darkTheme) 0x4DFF6B2B else 0x3DE85A1B
         val ansi16 = if (darkTheme) darkAnsi16 else lightAnsi16
 
         // Draw bounded rect instead of canvas.drawColor() which bleeds outside Compose AndroidView bounds
         bgPaint.color = defaultBg
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
+        startHandleVisible = false
+        endHandleVisible = false
+
         val s = session ?: return
         val padL = paddingLeft.toFloat()
         val padT = paddingTop.toFloat()
+
+        var scheduleSelectionClear = false
+        var scheduleMenuRefresh = false
 
         synchronized(s.lock) {
             val emu = s.emulator
@@ -313,6 +902,33 @@ class TerminalCanvasView(context: Context) : View(context) {
             val cols = emu.mColumns
             val palette = emu.mColors.mCurrentColors
             val maxTranscript = screen.activeTranscriptRows
+
+            // Keep scrollback viewport & selection pinned when live terminal output scrolls
+            val scrolled = emu.scrollCounter
+            if (scrolled != 0) {
+                emu.clearScrollCounter()
+                if (topRow < 0) {
+                    topRow = (topRow - scrolled).coerceAtLeast(-maxTranscript)
+                }
+                if (selectionActive) {
+                    selStart = selStart.copy(row = selStart.row - scrolled)
+                    selEnd = selEnd.copy(row = selEnd.row - scrolled)
+                    handlePivot = handlePivot.copy(row = handlePivot.row - scrolled)
+                    sweepAnchorStart = sweepAnchorStart.copy(row = sweepAnchorStart.row - scrolled)
+                    sweepAnchorEnd = sweepAnchorEnd.copy(row = sweepAnchorEnd.row - scrolled)
+                    if (selEnd.row < -maxTranscript) {
+                        scheduleSelectionClear = true
+                    } else {
+                        if (selStart.row < -maxTranscript) {
+                            selStart = CellPos(0, -maxTranscript)
+                        }
+                        if (dragMode == DragMode.NONE) {
+                            scheduleMenuRefresh = true
+                        }
+                    }
+                }
+            }
+
             if (topRow < -maxTranscript) topRow = -maxTranscript
             if (topRow > 0) topRow = 0
 
@@ -321,6 +937,7 @@ class TerminalCanvasView(context: Context) : View(context) {
             val showCursor = emu.shouldCursorBeVisible()
 
             val runBuilder = StringBuilder(cols * 2)
+            selectionFillPaint.color = selectionColor
 
             for (r in 0 until rows) {
                 val extRow = r + topRow
@@ -448,6 +1065,17 @@ class TerminalCanvasView(context: Context) : View(context) {
                     }
                 }
 
+                // Draw selection highlight overlay for this row
+                if (selectionActive && !scheduleSelectionClear && extRow in selStart.row..selEnd.row) {
+                    val rowSelStart = if (extRow == selStart.row) selStart.col.coerceIn(0, cols - 1) else 0
+                    val rowSelEnd = if (extRow == selEnd.row) selEnd.col.coerceIn(0, cols - 1) else cols - 1
+                    if (rowSelStart <= rowSelEnd) {
+                        val sx1 = padL + rowSelStart * cellWidth
+                        val sx2 = padL + (rowSelEnd + 1) * cellWidth
+                        canvas.drawRect(sx1, yTop, sx2, yTop + cellHeight, selectionFillPaint)
+                    }
+                }
+
                 // Draw cursor if visible on this row
                 if (showCursor && extRow == cursorRow && cursorCol in 0 until cols) {
                     val cx = padL + cursorCol * cellWidth
@@ -455,6 +1083,42 @@ class TerminalCanvasView(context: Context) : View(context) {
                     canvas.drawRect(cx, yTop + 1f, cx + max(3f, cellWidth * 0.18f), yTop + cellHeight - 1f, cursorPaint)
                 }
             }
+
+            // Draw start & end selection handles on top of all rows
+            if (selectionActive && !scheduleSelectionClear) {
+                val visMinRow = topRow
+                val visMaxRow = topRow + rows - 1
+                if (selStart.row in visMinRow..visMaxRow) {
+                    val r = selStart.row - topRow
+                    val x = padL + selStart.col.coerceIn(0, cols - 1) * cellWidth
+                    val yTop = padT + r * cellHeight
+                    drawSelectionHandle(canvas, true, x, yTop, yTop + cellHeight, accentColor, defaultBg)
+                }
+                if (selEnd.row in visMinRow..visMaxRow) {
+                    val r = selEnd.row - topRow
+                    val x = padL + (selEnd.col.coerceIn(0, cols - 1) + 1) * cellWidth
+                    val yTop = padT + r * cellHeight
+                    drawSelectionHandle(canvas, false, x, yTop, yTop + cellHeight, accentColor, defaultBg)
+                }
+            }
         }
+
+        if (scheduleSelectionClear) {
+            post { clearSelection() }
+        } else if (scheduleMenuRefresh) {
+            post { notifyContextMenu(hide = false) }
+        }
+    }
+
+    companion object {
+        private val LEADING_TRIM_CPS = setOf(
+            '"'.code, '\''.code, '`'.code,
+            '('.code, '['.code, '{'.code, '<'.code,
+        )
+        private val TRAILING_TRIM_CPS = setOf(
+            '"'.code, '\''.code, '`'.code,
+            ')'.code, ']'.code, '}'.code, '>'.code,
+            ','.code, ';'.code, ':'.code,
+        )
     }
 }
