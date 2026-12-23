@@ -199,8 +199,8 @@ pkg install -y geany gpicview chromium vlc
 
 1. **Clone the repository**:
    ```bash
-   git clone --recursive https://github.com/<owner>/<repo>.git
-   cd termux_gui
+   git clone --recursive https://github.com/skipday-io/gemux.git
+   cd gemux
    ```
 
 2. **Build a Debug APK**:
