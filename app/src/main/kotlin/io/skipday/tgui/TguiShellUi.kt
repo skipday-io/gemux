@@ -1064,6 +1064,13 @@ private fun SystemTab(
     val p = LocalTguiPalette.current
     val clipboard = LocalClipboardManager.current
 
+    if (state.showStorageSheet) {
+        StorageManagerSheet(
+            state = state,
+            onDismiss = { state.showStorageSheet = false },
+        )
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(12.dp),
@@ -1171,42 +1178,9 @@ private fun SystemTab(
             }
         }
 
-        // File & Media Cache card
+        // Storage Manager card (Termux + GEMUX)
         item {
-            var cacheBytes by remember { mutableStateOf(state.getCacheSizeBytes()) }
-            val cacheLabel = remember(cacheBytes) {
-                when {
-                    cacheBytes < 1024L -> "${cacheBytes} B"
-                    cacheBytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", cacheBytes / 1024.0)
-                    else -> String.format(Locale.US, "%.1f MB", cacheBytes / (1024.0 * 1024.0))
-                }
-            }
-            TguiSectionCard(
-                title = "File & Media Cache",
-                trailing = {
-                    Text(
-                        text = cacheLabel,
-                        fontFamily = JetBrainsMonoFont,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 10.sp,
-                        color = p.accent,
-                    )
-                },
-            ) {
-                Text(
-                    text = "SQLite directory index & thumbnails in app cacheDir. Encrypted zcrypt media is never cached.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = p.inkMuted,
-                )
-                TguiButton(
-                    text = "Clear Cache",
-                    accent = false,
-                    onClick = {
-                        state.clearFileCache { cacheBytes = state.getCacheSizeBytes() }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            StorageManagerCard(state = state)
         }
 
         // Theme selector

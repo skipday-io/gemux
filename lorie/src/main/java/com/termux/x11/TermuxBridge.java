@@ -66,11 +66,11 @@ final class TermuxBridge {
         return (v != null && !v.isEmpty()) ? v : fallback;
     }
 
-    private static String homeDir() {
+    static String homeDir() {
         return envOr("HOME", "/data/data/com.termux/files/home");
     }
 
-    private static String prefixDir() {
+    static String prefixDir() {
         return envOr("PREFIX", "/data/data/com.termux/files/usr");
     }
 
@@ -153,6 +153,10 @@ final class TermuxBridge {
                     return TermuxPackages.handlePkgJobCancel(req).toString();
                 case "pkgBinary":
                     return TermuxPackages.handlePkgBinary(req).toString();
+                case "storageScan":
+                    return TermuxStorage.handleStorageScan(req).toString();
+                case "storageClean":
+                    return TermuxStorage.handleStorageClean(req).toString();
                 default:
                     return err("Unknown action: " + action).toString();
             }

@@ -576,10 +576,146 @@ class TguiState(
         }
     }
 
-    private fun formatCacheBytes(bytes: Long): String = when {
-        bytes < 1024L -> "${bytes} B"
-        bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
-        else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    private fun formatCacheBytes(bytes: Long): String = formatStorageBytes(bytes)
+
+    // --- Storage Management (Termux + GEMUX) ---
+
+    var storageScan by mutableStateOf<StorageScanResult?>(null)
+    var storageScanning by mutableStateOf(false)
+    var storageCleaning by mutableStateOf(false)
+    var storageError by mutableStateOf<String?>(null)
+    var showStorageSheet by mutableStateOf(false)
+
+    private fun dirSizeBytes(dir: java.io.File): Long {
+        if (!dir.exists()) return 0L
+        if (dir.isFile) return dir.length()
+        val kids = dir.listFiles() ?: return 0L
+        var total = 0L
+        for (k in kids) total += dirSizeBytes(k)
+        return total
+    }
+
+    private fun buildGemuxStorageItems(): List<StorageItem> {
+        val out = mutableListOf<StorageItem>()
+        val fileCacheBytes = MediaCacheDb.getInstance(context).cacheSizeBytes(context)
+        if (fileCacheBytes > 0L) {
+            out.add(
+                StorageItem(
+                    id = "gemux_file_cache",
+                    name = "GEMUX File & Media Cache",
+                    category = "GEMUX",
+                    path = "app cacheDir / thumbs + db",
+                    description = "SQLite directory index & thumbnails (zcrypt never cached)",
+                    bytes = fileCacheBytes,
+                    isAppCache = true,
+                )
+            )
+        }
+        val iconDir = java.io.File(context.cacheDir, "market_icons")
+        val iconBytes = dirSizeBytes(iconDir)
+        if (iconBytes > 0L) {
+            out.add(
+                StorageItem(
+                    id = "gemux_icon_cache",
+                    name = "GEMUX Market Icon Cache",
+                    category = "GEMUX",
+                    path = "app cacheDir / market_icons",
+                    description = "Cached package icons downloaded for Market",
+                    bytes = iconBytes,
+                    isAppCache = true,
+                )
+            )
+        }
+        return out
+    }
+
+    fun scanStorage() {
+        if (storageScanning) return
+        storageScanning = true
+        storageError = null
+        scope.launch {
+            try {
+                val appItems = withContext(Dispatchers.IO) { buildGemuxStorageItems() }
+                if (connected) {
+                    rpc.scanStorage()
+                        .onSuccess { termux ->
+                            val merged = (termux.items + appItems).sortedByDescending { it.bytes }
+                            storageScan = termux.copy(items = merged)
+                        }
+                        .onFailure { err ->
+                            storageError = err.message ?: "Failed to scan Termux storage"
+                            storageScan = StorageScanResult(
+                                homeBytes = 0L,
+                                prefixBytes = 0L,
+                                deviceTotalBytes = context.cacheDir.totalSpace,
+                                deviceFreeBytes = context.cacheDir.usableSpace,
+                                items = appItems.sortedByDescending { it.bytes },
+                            )
+                        }
+                } else {
+                    storageScan = StorageScanResult(
+                        homeBytes = 0L,
+                        prefixBytes = 0L,
+                        deviceTotalBytes = context.cacheDir.totalSpace,
+                        deviceFreeBytes = context.cacheDir.usableSpace,
+                        items = appItems.sortedByDescending { it.bytes },
+                    )
+                }
+            } finally {
+                storageScanning = false
+            }
+        }
+    }
+
+    fun cleanStorage(selectedIds: Set<String>, onDone: (Long) -> Unit = {}) {
+        if (selectedIds.isEmpty() || storageCleaning) return
+        storageCleaning = true
+        storageError = null
+        scope.launch {
+            var totalFreed = 0L
+            val errors = mutableListOf<String>()
+            try {
+                val localIds = selectedIds.filter { it.startsWith("gemux_") }
+                val termuxIds = selectedIds.filter { !it.startsWith("gemux_") }
+
+                if (localIds.isNotEmpty()) {
+                    totalFreed += withContext(Dispatchers.IO) {
+                        var freed = 0L
+                        if ("gemux_file_cache" in localIds) {
+                            freed += MediaCacheDb.getInstance(context).clearAll(context)
+                        }
+                        if ("gemux_icon_cache" in localIds) {
+                            val iconDir = java.io.File(context.cacheDir, "market_icons")
+                            val before = dirSizeBytes(iconDir)
+                            iconDir.listFiles()?.forEach { it.deleteRecursively() }
+                            val after = dirSizeBytes(iconDir)
+                            freed += (before - after).coerceAtLeast(0L)
+                        }
+                        freed
+                    }
+                }
+
+                if (termuxIds.isNotEmpty() && connected) {
+                    rpc.cleanStorage(termuxIds)
+                        .onSuccess { res ->
+                            totalFreed += res.freedBytes
+                            errors.addAll(res.errors)
+                        }
+                        .onFailure { err ->
+                            errors.add(err.message ?: "Termux clean failed")
+                        }
+                }
+
+                if (errors.isNotEmpty()) {
+                    storageError = errors.joinToString("; ")
+                }
+                showToast("Freed ${formatStorageBytes(totalFreed)}")
+                onDone(totalFreed)
+            } finally {
+                storageCleaning = false
+                scanStorage()
+            }
+        }
     }
 
     fun loadDirectory(path: String = currentDir, forceRefresh: Boolean = false) {

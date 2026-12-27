@@ -177,6 +177,33 @@ data class PackageJobPollResult(
     val lines: List<String>,
 )
 
+data class StorageItem(
+    val id: String,
+    val name: String,
+    val category: String,
+    val path: String,
+    val description: String,
+    val bytes: Long,
+    val isAppCache: Boolean = false,
+)
+
+data class StorageScanResult(
+    val homeBytes: Long,
+    val prefixBytes: Long,
+    val deviceTotalBytes: Long,
+    val deviceFreeBytes: Long,
+    val items: List<StorageItem>,
+) {
+    val termuxTotalBytes: Long get() = homeBytes + prefixBytes
+    val reclaimableBytes: Long get() = items.sumOf { it.bytes }
+}
+
+data class StorageCleanResult(
+    val freedBytes: Long,
+    val cleanedIds: List<String>,
+    val errors: List<String>,
+)
+
 class TermuxRpcClient(private val serviceProvider: () -> ICmdEntryInterface?) {
 
     private suspend fun call(action: String, payload: JSONObject = JSONObject()): Result<JSONObject> =
@@ -620,6 +647,58 @@ class TermuxRpcClient(private val serviceProvider: () -> ICmdEntryInterface?) {
 
     suspend fun resolvePackageBinary(name: String): Result<String> =
         call("pkgBinary", JSONObject().put("name", name)).map { it.optString("binary", name) }
+
+    suspend fun scanStorage(): Result<StorageScanResult> =
+        call("storageScan").map { obj ->
+            val arr = obj.optJSONArray("items")
+            val list = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        add(
+                            StorageItem(
+                                id = o.optString("id"),
+                                name = o.optString("name"),
+                                category = o.optString("category"),
+                                path = o.optString("path"),
+                                description = o.optString("description"),
+                                bytes = o.optLong("bytes", 0L),
+                                isAppCache = false,
+                            )
+                        )
+                    }
+                }
+            }
+            StorageScanResult(
+                homeBytes = obj.optLong("homeBytes", 0L),
+                prefixBytes = obj.optLong("prefixBytes", 0L),
+                deviceTotalBytes = obj.optLong("deviceTotalBytes", 0L),
+                deviceFreeBytes = obj.optLong("deviceFreeBytes", 0L),
+                items = list,
+            )
+        }
+
+    suspend fun cleanStorage(ids: List<String>): Result<StorageCleanResult> {
+        val arr = JSONArray()
+        ids.forEach { arr.put(it) }
+        return call("storageClean", JSONObject().put("ids", arr)).map { obj ->
+            val cleanedArr = obj.optJSONArray("cleaned")
+            val errArr = obj.optJSONArray("errors")
+            StorageCleanResult(
+                freedBytes = obj.optLong("freedBytes", 0L),
+                cleanedIds = buildList {
+                    if (cleanedArr != null) {
+                        for (i in 0 until cleanedArr.length()) add(cleanedArr.optString(i))
+                    }
+                },
+                errors = buildList {
+                    if (errArr != null) {
+                        for (i in 0 until errArr.length()) add(errArr.optString(i))
+                    }
+                },
+            )
+        }
+    }
 
     private fun parseZcryptResult(obj: JSONObject): ZcryptResult {
         val errArr = obj.optJSONArray("errors")
