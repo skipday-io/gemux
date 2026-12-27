@@ -1,6 +1,12 @@
 package io.skipday.tgui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.os.PowerManager
 import android.content.pm.PackageManager
 import kotlinx.coroutines.DelicateCoroutinesApi
@@ -80,12 +86,37 @@ class TguiState(
     var activeTab by mutableStateOf(ShellTab.APPS)
     var connected by mutableStateOf(false)
     var startingSession by mutableStateOf(false)
+    var bridgeStale by mutableStateOf(false)
+        private set
+    private var autoRestartAttempted = false
     var toastMessage by mutableStateOf<String?>(null)
 
     var status by mutableStateOf(TermuxStatus())
     var apps by mutableStateOf<List<DesktopApp>>(emptyList())
     var appQuery by mutableStateOf("")
     var selectedCategory by mutableStateOf("All")
+
+    // Termux Package Manager (Market) state
+    var appsSection by mutableStateOf(AppsSection.INSTALLED)
+    var marketFilter by mutableStateOf(MarketFilter.FEATURED)
+    var marketQuery by mutableStateOf("")
+    var marketPackages by mutableStateOf<List<MarketPackage>>(emptyList())
+        private set
+    var marketLoading by mutableStateOf(false)
+        private set
+    var marketError by mutableStateOf<String?>(null)
+        private set
+    var x11RepoEnabled by mutableStateOf(true)
+        private set
+    var marketInstalledCount by mutableIntStateOf(0)
+        private set
+    var marketUpgradableCount by mutableIntStateOf(0)
+        private set
+    var activePkgJob by mutableStateOf<PackageJobState?>(null)
+        private set
+    var pkgJobLogLines by mutableStateOf<List<String>>(emptyList())
+        private set
+    var pkgJobSheetExpanded by mutableStateOf(false)
     var windows by mutableStateOf<List<XWindowInfo>>(emptyList())
     var tmuxSessions by mutableStateOf<List<TmuxSession>>(emptyList())
     val iconCache = mutableStateMapOf<String, Bitmap?>()
@@ -144,9 +175,27 @@ class TguiState(
         private set
     var runCommandGranted by mutableStateOf(true)
         private set
+    var setupOnboardingCompleted by mutableStateOf(prefs.getBoolean("setup_onboarding_completed", false))
+        private set
     var activePeekPath by mutableStateOf<String?>(null)
         private set
     private var nextAutoLockId = 1L
+
+    val mandatorySetupReady: Boolean
+        get() = termuxInstalled && runCommandGranted && connected
+
+    val allSetupReady: Boolean
+        get() = mandatorySetupReady && status.termuxDrawOverApps
+
+    val shouldShowInitialSetup: Boolean
+        get() = !mandatorySetupReady || (!setupOnboardingCompleted && !allSetupReady)
+
+    fun completeSetupOnboarding() {
+        if (!setupOnboardingCompleted) {
+            setupOnboardingCompleted = true
+            prefs.edit().putBoolean("setup_onboarding_completed", true).apply()
+        }
+    }
 
     fun refreshSetupStatus() {
         termuxInstalled = try {
@@ -157,6 +206,9 @@ class TguiState(
         }
         runCommandGranted = context.checkSelfPermission("com.termux.permission.RUN_COMMAND") ==
             PackageManager.PERMISSION_GRANTED
+        if (allSetupReady) {
+            completeSetupOnboarding()
+        }
     }
 
     init {
@@ -215,8 +267,43 @@ class TguiState(
     var terminalFontSp by mutableFloatStateOf(prefs.getFloat("term_font_sp", 13f))
     var openingTerminal by mutableStateOf(false)
     var showTerminalExtraKeys by mutableStateOf(prefs.getBoolean("term_extra_keys", true))
-    var extraKeysCtrlArmed by mutableStateOf(false)
-    var extraKeysAltArmed by mutableStateOf(false)
+    var extraKeysCtrlState by mutableStateOf(ExtraModifierState.OFF)
+    var extraKeysAltState by mutableStateOf(ExtraModifierState.OFF)
+
+    fun consumeOneShotExtraModifiers() {
+        val nextCtrl = extraKeysCtrlState.afterKeyConsumed()
+        val nextAlt = extraKeysAltState.afterKeyConsumed()
+        if (nextCtrl != extraKeysCtrlState) extraKeysCtrlState = nextCtrl
+        if (nextAlt != extraKeysAltState) extraKeysAltState = nextAlt
+    }
+
+    fun copyToSystemClipboard(text: String, toast: String? = null) {
+        if (text.isEmpty()) return
+        runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("gemux", text))
+            if (!toast.isNullOrEmpty()) showToast(toast)
+        }
+    }
+
+    fun triggerTerminalBell() {
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vibrator?.hasVibrator() == true) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(18L)
+                }
+            }
+        }
+    }
 
     fun setTerminalFont(sp: Float) {
         val clamped = sp.coerceIn(9f, 24f)
@@ -338,12 +425,44 @@ class TguiState(
         }
     }
 
+    private fun isBridgeStale(bridgeApkPath: String): Boolean {
+        val currentApk = context.applicationInfo.sourceDir.orEmpty()
+        if (currentApk.isEmpty()) return false
+        val currentCanon = runCatching { java.io.File(currentApk).canonicalPath }.getOrDefault(currentApk)
+        val runningPaths = bridgeApkPath.split(':').filter { it.isNotBlank() }
+        if (runningPaths.isEmpty()) return true
+        return runningPaths.none { path ->
+            path == currentApk ||
+                runCatching { java.io.File(path).canonicalPath }.getOrDefault(path) == currentCanon
+        }
+    }
+
     fun refreshAll() {
         scope.launch {
+            var restartingStaleBridge = false
             rpc.getStatus().onSuccess { st ->
                 status = st
                 if (currentDir.isEmpty()) currentDir = st.home
+                if (allSetupReady) completeSetupOnboarding()
+                val stale = isBridgeStale(st.bridgeApkPath)
+                bridgeStale = stale
+                if (stale && !autoRestartAttempted) {
+                    autoRestartAttempted = true
+                    val res = TermuxSessionStarter.startViaRunCommand(context)
+                    res.onSuccess {
+                        restartingStaleBridge = true
+                        startingSession = true
+                        showToast("App updated — reloading Termux bridge...")
+                        scope.launch {
+                            delay(6000)
+                            if (!connected) startingSession = false
+                        }
+                    }.onFailure {
+                        showToast("App updated — tap Restart in System → X11 Session")
+                    }
+                }
             }
+            if (restartingStaleBridge) return@launch
             rpc.listApps().onSuccess { list ->
                 apps = list
                 loadAppIcons(list)
@@ -708,6 +827,14 @@ class TguiState(
 
     fun onAppResumed() {
         refreshSetupStatus()
+        if (connected) {
+            scope.launch {
+                rpc.getStatus().onSuccess { st ->
+                    status = st
+                    if (allSetupReady) completeSetupOnboarding()
+                }
+            }
+        }
         if (needsDirRefreshOnResume && connected && !autoLockBusy) {
             needsDirRefreshOnResume = false
             loadDirectory(currentDir, forceRefresh = true)
@@ -882,6 +1009,8 @@ class TguiState(
                         onDirty = { terminalRenderTick++ },
                         onTitleChanged = { terminalRenderTick++ },
                         onExited = { terminalRenderTick++ },
+                        onCopyToClipboard = { text -> copyToSystemClipboard(text, "Copied via OSC 52") },
+                        onBell = { triggerTerminalBell() },
                     )
                     terminalSessions.add(session)
                     activeTerminalId = id
@@ -911,7 +1040,109 @@ class TguiState(
         }
     }
 
-    fun closeAllTerminals() {
+    fun loadMarketPackages(forceRefresh: Boolean = false) {
+        if (!connected || marketLoading) return
+        marketLoading = true
+        marketError = null
+        scope.launch {
+            rpc.loadPackageCatalog(force = forceRefresh)
+                .onSuccess { cat ->
+                    marketPackages = cat.packages
+                    x11RepoEnabled = cat.x11RepoEnabled
+                    marketInstalledCount = cat.installedCount
+                    marketUpgradableCount = cat.upgradableCount
+                }
+                .onFailure { err ->
+                    marketError = err.message ?: "Failed to load package catalog"
+                }
+            marketLoading = false
+        }
+    }
+
+    fun runPackageAction(action: String, packages: List<String> = emptyList()) {
+        if (!connected) return
+        if (activePkgJob?.running == true) {
+            showToast("Package operation already running")
+            pkgJobSheetExpanded = true
+            return
+        }
+        val label = when (action) {
+            "update" -> "Sync repos"
+            "enableX11" -> "Enable x11-repo"
+            "upgradeAll" -> "Upgrade all"
+            "install" -> "Install ${packages.joinToString(", ")}"
+            "uninstall" -> "Remove ${packages.joinToString(", ")}"
+            "upgrade" -> "Update ${packages.joinToString(", ")}"
+            else -> action
+        }
+        scope.launch {
+            rpc.startPackageJob(action, packages)
+                .onSuccess { jobId ->
+                    activePkgJob = PackageJobState(
+                        id = jobId,
+                        action = action,
+                        packages = packages,
+                        label = label,
+                        running = true,
+                    )
+                    pkgJobLogLines = emptyList()
+                    pkgJobSheetExpanded = true
+                    pollPackageJobUntilDone(jobId)
+                }
+                .onFailure { err ->
+                    showToast(err.message ?: "Failed to start package job")
+                }
+        }
+    }
+
+    private suspend fun pollPackageJobUntilDone(jobId: String) {
+        var cursor = 0
+        while (true) {
+            delay(350L)
+            val poll = rpc.pollPackageJob(jobId, cursor).getOrNull() ?: break
+            if (poll.lines.isNotEmpty()) {
+                val merged = (pkgJobLogLines + poll.lines)
+                pkgJobLogLines = if (merged.size > 500) merged.takeLast(500) else merged
+            }
+            cursor = poll.totalLines
+            val cur = activePkgJob
+            if (cur == null || cur.id != jobId) break
+            activePkgJob = cur.copy(running = poll.running, exitCode = poll.exitCode)
+            if (!poll.running) {
+                if (poll.exitCode == 0) {
+                    showToast("${cur.label} completed")
+                } else {
+                    showToast("${cur.label} failed (exit ${poll.exitCode})")
+                }
+                loadMarketPackages(forceRefresh = true)
+                rpc.listApps().onSuccess { list ->
+                    apps = list
+                    loadAppIcons(list)
+                }
+                break
+            }
+        }
+    }
+
+    fun cancelActivePackageJob() {
+        val job = activePkgJob ?: return
+        if (!job.running) return
+        scope.launch {
+            rpc.cancelPackageJob(job.id)
+        }
+    }
+
+    fun dismissPackageJob() {
+        if (activePkgJob?.running == true) {
+            pkgJobSheetExpanded = false
+        } else {
+            activePkgJob = null
+            pkgJobLogLines = emptyList()
+            pkgJobSheetExpanded = false
+        }
+    }
+
+        fun closeAllTerminals() {
         terminalSessions.forEach { it.close() }
         terminalSessions.clear()
         activeTerminalId = null

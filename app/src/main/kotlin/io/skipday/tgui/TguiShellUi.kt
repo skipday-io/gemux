@@ -3,6 +3,7 @@ package io.skipday.tgui
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.app.ActivityCompat
@@ -200,22 +201,19 @@ fun TguiShellOverlay(
                 if (overlayImeVisible && (state.previewEntry != null || state.x11Fullscreen)) {
                     val rootView = LocalView.current.rootView
                     TguiExtraKeysBar(
-                        ctrlArmed = state.extraKeysCtrlArmed,
-                        altArmed = state.extraKeysAltArmed,
-                        onToggleCtrl = { state.extraKeysCtrlArmed = !state.extraKeysCtrlArmed },
-                        onToggleAlt = { state.extraKeysAltArmed = !state.extraKeysAltArmed },
+                        ctrlState = state.extraKeysCtrlState,
+                        altState = state.extraKeysAltState,
+                        onCtrlStateChange = { state.extraKeysCtrlState = it },
+                        onAltStateChange = { state.extraKeysAltState = it },
                         onKey = { key ->
                             dispatchExtraKeyToView(
                                 rootView = rootView,
                                 key = key,
-                                ctrlArmed = state.extraKeysCtrlArmed,
-                                altArmed = state.extraKeysAltArmed,
+                                ctrlArmed = state.extraKeysCtrlState.isActive,
+                                altArmed = state.extraKeysAltState.isActive,
                             )
-                            if (!key.isModifier && (state.extraKeysCtrlArmed || state.extraKeysAltArmed)) {
-                                state.extraKeysCtrlArmed = false
-                                state.extraKeysAltArmed = false
-                            }
                         },
+                        onKeyBurstFinished = { state.consumeOneShotExtraModifiers() },
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .imePadding(),
@@ -469,22 +467,19 @@ private fun FullShellSurface(
         if (imeVisible && state.activeTab != ShellTab.TERMINAL) {
             val rootView = LocalView.current.rootView
             TguiExtraKeysBar(
-                ctrlArmed = state.extraKeysCtrlArmed,
-                altArmed = state.extraKeysAltArmed,
-                onToggleCtrl = { state.extraKeysCtrlArmed = !state.extraKeysCtrlArmed },
-                onToggleAlt = { state.extraKeysAltArmed = !state.extraKeysAltArmed },
+                ctrlState = state.extraKeysCtrlState,
+                altState = state.extraKeysAltState,
+                onCtrlStateChange = { state.extraKeysCtrlState = it },
+                onAltStateChange = { state.extraKeysAltState = it },
                 onKey = { key ->
                     dispatchExtraKeyToView(
                         rootView = rootView,
                         key = key,
-                        ctrlArmed = state.extraKeysCtrlArmed,
-                        altArmed = state.extraKeysAltArmed,
+                        ctrlArmed = state.extraKeysCtrlState.isActive,
+                        altArmed = state.extraKeysAltState.isActive,
                     )
-                    if (!key.isModifier && (state.extraKeysCtrlArmed || state.extraKeysAltArmed)) {
-                        state.extraKeysCtrlArmed = false
-                        state.extraKeysAltArmed = false
-                    }
                 },
+                onKeyBurstFinished = { state.consumeOneShotExtraModifiers() },
             )
         }
 
@@ -493,7 +488,7 @@ private fun FullShellSurface(
             TguiBottomDock(
                 activeTab = state.activeTab,
                 windowCount = state.windows.size,
-                systemAlert = state.autoLockQueue.isNotEmpty() || state.autoLockBusy,
+                systemAlert = state.autoLockQueue.isNotEmpty() || state.autoLockBusy || !state.mandatorySetupReady,
                 onSelect = { tab ->
                     state.activeTab = tab
                     if (state.connected) {
@@ -521,7 +516,7 @@ private fun FullShellSurface(
 @Composable
 private fun AppsTab(state: TguiState) {
     val p = LocalTguiPalette.current
-    if (!state.connected) {
+    if (state.shouldShowInitialSetup) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -529,8 +524,12 @@ private fun AppsTab(state: TguiState) {
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            DynamicSetupGuideCard(state = state, compactWhenReady = false)
-            if (state.termuxInstalled && state.runCommandGranted) {
+            DynamicSetupGuideCard(
+                state = state,
+                compactWhenReady = false,
+                showContinueAction = state.mandatorySetupReady,
+            )
+            if (!state.connected && state.termuxInstalled && state.runCommandGranted) {
                 TguiSectionCard(title = "Session Control") {
                     Text(
                         text = "Connects directly to Termux over native Binder IPC — zero daemon, zero VNC.",
@@ -563,11 +562,30 @@ private fun AppsTab(state: TguiState) {
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 4.dp)) {
+            TguiSegmentedControl(
+                items = AppsSection.entries,
+                selected = state.appsSection,
+                labelOf = { section ->
+                    when (section) {
+                        AppsSection.INSTALLED -> if (state.apps.isNotEmpty()) "${section.label} (${state.apps.size})" else section.label
+                        AppsSection.MARKET -> if (state.marketUpgradableCount > 0) "${section.label} · ${state.marketUpgradableCount}" else section.label
+                    }
+                },
+                onSelect = { state.appsSection = it },
+            )
+        }
+
+        if (state.appsSection == AppsSection.MARKET) {
+            MarketContent(state = state)
+            return
+        }
+
         CompactSearchBar(
             value = state.appQuery,
             onValueChange = { state.appQuery = it },
             placeholder = "Search Linux apps...",
-            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 6.dp),
+            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
         )
 
         // Running window strip
@@ -1027,6 +1045,13 @@ private fun SystemTab(
     ) {
         item {
             TguiSectionCard(title = "X11 Session") {
+                if (state.bridgeStale) {
+                    Text(
+                        text = "Termux bridge is running an older APK — tap Restart to reload.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = p.accent,
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TguiButton(
                         text = if (state.connected) "Restart" else "Start X11",
@@ -1562,29 +1587,128 @@ private const val TERMUX_ONE_LINE_SETUP =
 private fun DynamicSetupGuideCard(
     state: TguiState,
     compactWhenReady: Boolean,
+    showContinueAction: Boolean = false,
 ) {
     val p = LocalTguiPalette.current
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val allReady = state.termuxInstalled && state.runCommandGranted && state.connected
+    val mandatoryReady = state.mandatorySetupReady
+    val overlayReady = state.connected && state.status.termuxDrawOverApps
+    val allReady = state.allSetupReady
     var expanded by remember(allReady, compactWhenReady) { mutableStateOf(!allReady || !compactWhenReady) }
+    var showTermuxCmd by remember(state.connected) { mutableStateOf(!state.connected) }
+
+    val openFdroidTermux = {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://f-droid.org/packages/com.termux/"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }
+        Unit
+    }
+    val requestRunCommand = {
+        val act = context as? Activity
+        if (act != null) {
+            ActivityCompat.requestPermissions(act, arrayOf("com.termux.permission.RUN_COMMAND"), 1001)
+        } else {
+            runCatching {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:${context.packageName}"),
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }.onFailure {
+                state.showToast("Enable RUN_COMMAND in Android App Settings")
+            }
+        }
+        Unit
+    }
+    val openTermuxOverlaySettings = {
+        val overlayIntent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:com.termux"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching {
+            state.showToast("Select Termux -> Allow \"Appear on top\"")
+            context.startActivity(overlayIntent)
+        }.onFailure {
+            runCatching {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:com.termux"),
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }.onFailure {
+                state.showToast("Open Android Settings -> Apps -> Termux -> Appear on top")
+            }
+        }
+        Unit
+    }
+
+    val cardTitle = when {
+        allReady -> "Setup · Environment Ready"
+        mandatoryReady -> "Setup · Almost Done"
+        else -> "Dynamic Setup Guide"
+    }
+    val headerTrailingText = when {
+        allReady -> if (expanded) "HIDE" else "GUIDE"
+        mandatoryReady -> if (expanded) "OPTIONAL" else "EXPAND"
+        else -> "ACTION NEEDED"
+    }
+    val headerTrailingColor = when {
+        allReady -> p.live
+        mandatoryReady -> p.inkMuted
+        else -> p.accent
+    }
 
     TguiSectionCard(
-        title = if (allReady) "Setup · Environment Ready" else "Dynamic Setup Guide",
+        title = cardTitle,
         trailing = {
             Text(
-                text = if (allReady) (if (expanded) "HIDE" else "GUIDE") else "ACTION NEEDED",
+                text = headerTrailingText,
                 fontFamily = JetBrainsMonoFont,
                 fontWeight = FontWeight.Bold,
                 fontSize = 9.5.sp,
-                color = if (allReady) p.live else p.accent,
+                color = headerTrailingColor,
                 modifier = Modifier.clickable { expanded = !expanded },
             )
         },
     ) {
-        SetupStatusRow("1. Termux (F-Droid / GitHub)", state.termuxInstalled)
-        SetupStatusRow("2. RUN_COMMAND Permission", state.runCommandGranted)
-        SetupStatusRow("3. X11 Bridge & Openbox (:0)", state.connected)
+        SetupStatusRow(
+            label = "1. Termux (F-Droid / GitHub)",
+            ready = state.termuxInstalled,
+            actionLabel = if (!state.termuxInstalled) "INSTALL" else null,
+            onAction = if (!state.termuxInstalled) openFdroidTermux else null,
+        )
+        SetupStatusRow(
+            label = "2. RUN_COMMAND Permission",
+            ready = state.runCommandGranted,
+            actionLabel = if (state.termuxInstalled && !state.runCommandGranted) "GRANT" else null,
+            onAction = if (state.termuxInstalled && !state.runCommandGranted) requestRunCommand else null,
+        )
+        SetupStatusRow(
+            label = "3. X11 Bridge & Openbox (:0)",
+            ready = state.connected,
+            actionLabel = if (!state.connected && state.termuxInstalled && state.runCommandGranted) {
+                if (state.startingSession) "STARTING" else "START"
+            } else null,
+            onAction = if (!state.connected && state.termuxInstalled && state.runCommandGranted && !state.startingSession) {
+                { state.startTermuxSession() }
+            } else null,
+        )
+        if (state.termuxInstalled) {
+            SetupStatusRow(
+                label = "4. Termux Overlay (termux-open)",
+                subtitle = if (!overlayReady) "Allow Termux \"Appear on top\" for termux-open & URLs" else null,
+                ready = overlayReady,
+                optional = true,
+                actionLabel = if (!overlayReady) "ENABLE" else null,
+                onAction = if (!overlayReady) openTermuxOverlaySettings else null,
+            )
+        }
 
         if (!expanded) return@TguiSectionCard
 
@@ -1606,14 +1730,7 @@ private fun DynamicSetupGuideCard(
                 TguiButton(
                     text = "Get on F-Droid",
                     accent = true,
-                    onClick = {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse("https://f-droid.org/packages/com.termux/"))
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                            )
-                        }
-                    },
+                    onClick = openFdroidTermux,
                     modifier = Modifier.weight(1f),
                 )
                 TguiButton(
@@ -1641,86 +1758,145 @@ private fun DynamicSetupGuideCard(
             TguiButton(
                 text = "Grant Permission",
                 accent = true,
-                onClick = {
-                    val act = context as? Activity
-                    if (act != null) {
-                        ActivityCompat.requestPermissions(act, arrayOf("com.termux.permission.RUN_COMMAND"), 1001)
-                    } else {
-                        state.showToast("Enable RUN_COMMAND in Android App Settings")
-                    }
-                },
+                onClick = requestRunCommand,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
 
-        if (state.termuxInstalled && (!state.connected || expanded)) {
+        if (state.termuxInstalled && !overlayReady) {
             Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border))
             Text(
-                text = "ONE-LINE TERMUX SETUP",
+                text = "OPTIONAL · ENABLE TERMUX-OPEN",
                 fontFamily = JetBrainsMonoFont,
                 fontWeight = FontWeight.Bold,
                 fontSize = 10.sp,
-                color = if (state.connected) p.inkMuted else p.accent,
+                color = if (mandatoryReady) p.accent else p.inkMuted,
             )
             Text(
-                text = "Run once inside Termux to enable external apps and install X11 + Openbox + Thunar:",
+                text = "Allow Termux to \"Display over other apps\" so termux-open, termux-open-url, and am start can open Android apps from GEMUX's terminal.",
                 style = MaterialTheme.typography.bodySmall,
                 color = p.inkMuted,
             )
-            Box(
+            TguiButton(
+                text = "Open Termux Overlay Settings",
+                accent = mandatoryReady,
+                onClick = openTermuxOverlaySettings,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        if (state.termuxInstalled) {
+            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border))
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(TguiCorner)
-                    .background(p.surfaceSubtle)
-                    .border(1.dp, p.border, TguiCorner)
-                    .padding(10.dp),
+                    .clickable { showTermuxCmd = !showTermuxCmd },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = TERMUX_ONE_LINE_SETUP,
+                    text = "ONE-LINE TERMUX SETUP",
                     fontFamily = JetBrainsMonoFont,
-                    fontSize = 10.5.sp,
-                    lineHeight = 15.sp,
-                    color = p.ink,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    color = if (state.connected) p.inkMuted else p.accent,
+                )
+                Text(
+                    text = if (showTermuxCmd) "HIDE" else "SHOW",
+                    fontFamily = JetBrainsMonoFont,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.5.sp,
+                    color = p.inkMuted,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                TguiButton(
-                    text = "Copy Setup",
-                    icon = Icons.Outlined.ContentCopy,
-                    accent = !state.connected,
-                    onClick = {
-                        clipboard.setText(AnnotatedString(TERMUX_ONE_LINE_SETUP))
-                        state.showToast("Setup command copied")
-                    },
-                    modifier = Modifier.weight(1f),
+            if (showTermuxCmd) {
+                Text(
+                    text = "Run once inside Termux to enable external apps and install X11 + Openbox + Thunar:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = p.inkMuted,
                 )
-                TguiButton(
-                    text = "Open Termux",
-                    accent = false,
-                    onClick = {
-                        val launch = context.packageManager.getLaunchIntentForPackage("com.termux")
-                        if (launch != null) {
-                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            context.startActivity(launch)
-                        } else {
-                            state.showToast("Termux not installed")
-                        }
-                    },
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(TguiCorner)
+                        .background(p.surfaceSubtle)
+                        .border(1.dp, p.border, TguiCorner)
+                        .padding(10.dp),
+                ) {
+                    Text(
+                        text = TERMUX_ONE_LINE_SETUP,
+                        fontFamily = JetBrainsMonoFont,
+                        fontSize = 10.5.sp,
+                        lineHeight = 15.sp,
+                        color = p.ink,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    TguiButton(
+                        text = "Copy Setup",
+                        icon = Icons.Outlined.ContentCopy,
+                        accent = !state.connected,
+                        onClick = {
+                            clipboard.setText(AnnotatedString(TERMUX_ONE_LINE_SETUP))
+                            state.showToast("Setup command copied")
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TguiButton(
+                        text = "Open Termux",
+                        accent = false,
+                        onClick = {
+                            val launch = context.packageManager.getLaunchIntentForPackage("com.termux")
+                            if (launch != null) {
+                                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                context.startActivity(launch)
+                            } else {
+                                state.showToast("Termux not installed")
+                            }
+                        },
+                    )
+                }
             }
+        }
+
+        if (showContinueAction && mandatoryReady) {
+            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border))
+            TguiButton(
+                text = if (allReady) "Enter GEMUX" else "Skip Optional & Continue",
+                accent = allReady,
+                onClick = { state.completeSetupOnboarding() },
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }
 
 @Composable
-private fun SetupStatusRow(label: String, ready: Boolean) {
+private fun SetupStatusRow(
+    label: String,
+    ready: Boolean,
+    optional: Boolean = false,
+    subtitle: String? = null,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
     val p = LocalTguiPalette.current
+    val statusColor = when {
+        ready -> p.live
+        optional -> p.inkMuted
+        else -> p.accent
+    }
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (!ready && onAction != null) Modifier.clickable(onClick = onAction) else Modifier,
+            ),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
+            modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1728,21 +1904,61 @@ private fun SetupStatusRow(label: String, ready: Boolean) {
                 modifier = Modifier
                     .size(7.dp)
                     .clip(TguiCornerTight)
-                    .background(if (ready) p.live else p.accent),
+                    .background(statusColor),
             )
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = label,
+                    fontFamily = OutfitFont,
+                    fontSize = 12.5.sp,
+                    color = p.ink,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        fontFamily = OutfitFont,
+                        fontSize = 11.sp,
+                        color = p.inkMuted,
+                    )
+                }
+            }
+        }
+        if (!ready && actionLabel != null && onAction != null) {
+            Box(
+                modifier = Modifier
+                    .clip(TguiCornerTight)
+                    .background(if (optional) p.surfaceSubtle else p.accent)
+                    .border(
+                        1.dp,
+                        if (optional) p.borderStrong else p.accent,
+                        TguiCornerTight,
+                    )
+                    .clickable(onClick = onAction)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = actionLabel.uppercase(),
+                    fontFamily = JetBrainsMonoFont,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.5.sp,
+                    letterSpacing = 0.5.sp,
+                    color = if (optional) p.ink else p.onAccent,
+                )
+            }
+        } else {
+            val badgeText = when {
+                ready -> "READY"
+                optional -> "OPTIONAL"
+                else -> "PENDING"
+            }
             Text(
-                text = label,
-                fontFamily = OutfitFont,
-                fontSize = 12.5.sp,
-                color = p.ink,
+                text = badgeText,
+                fontFamily = JetBrainsMonoFont,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.5.sp,
+                color = statusColor,
             )
         }
-        Text(
-            text = if (ready) "READY" else "PENDING",
-            fontFamily = JetBrainsMonoFont,
-            fontWeight = FontWeight.Bold,
-            fontSize = 9.5.sp,
-            color = if (ready) p.live else p.accent,
-        )
     }
 }

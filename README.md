@@ -42,8 +42,8 @@
 
 GEMUX replaces juggling separate X11 viewers, terminal emulators, and file browsers with one cohesive 5-tab workspace:
 
-- **Apps**: One-tap launcher for installed Linux GUI applications inside Termux (automatic `.desktop` discovery, search, category filters, and running window chips).
-- **Terminal**: Native Android PTY terminal connected directly to your Termux shell with **JetBrains Mono Nerd Font** ligatures, extra-key row, and pinch/zoom controls.
+- **Apps & Market**: One-tap launcher for installed Linux GUI applications (automatic `.desktop` discovery, search, category filters, and running window chips) paired with a built-in **Termux Package Manager (Market)**—browse `Featured`, `X11 GUI`, `All`, `Installed`, and `Updates`, enable `x11-repo`, inspect package icons, maintainer, dependencies, SHA-256 provenance, upstream repo, and `termux-packages` build recipes, and run install/update/uninstall jobs with a live APT log sheet.
+- **Terminal**: Native Android PTY terminal connected directly to your Termux shell with **JetBrains Mono Nerd Font** ligatures, a 2-row hold-to-repeat extra-keys bar (3-state `CTRL`/`ALT` with long-press lock & DECCKM/xterm key encoding), bracketed paste, SGR mouse & alt-screen touch scrolling, OSC 52 clipboard sync, DECSCUSR cursor shapes, text selection with one-tap URL opening, and pinch-to-zoom controls.
 - **Files**: High-speed Termux & Android shared-storage file manager (`~/` and `~/storage/`) powered by parallel native `stat()` directory scanning, persistent view/sort/hidden/zoom preferences, an SQLite directory & media thumbnail cache, full-screen image/video/PDF/code preview with auto-hiding HUD and long-press context menu, plus built-in `zcrypt` encryption with **Ephemeral Peek** and **Auto-Lock on Exit**.
 - **Windows (X11)**: Embedded `termux-x11` canvas with live Openbox window tabs, hardware-fader DPI/zoom slider (`100%–300%` + `1× / 1.5× / 2× / 2.5×` presets), touch/trackpad input, software keyboard toggle, and **Mobile Mode** (optimizes GTK/Qt scaling, overlay scrollbars, Thunar single-click, and Chromium touch events).
 - **System**: Theme switcher (**Light / Dark / System**), X11 session & Openbox controls, Mobile Mode toggle, SQLite media cache manager (**Clear Cache**), dynamic environment setup checklist, privacy summary, and version/license info.
@@ -90,7 +90,7 @@ GEMUX requires **zero background daemons, zero VNC servers, and zero SSH/TCP loo
 
 GEMUX is designed to be **100% local, offline, and privacy-first**:
 
-- **Zero Telemetry & Zero Network Calls**: GEMUX has no analytics, crash-reporting SDKs, ads, accounts, or cloud sync. Every operation stays strictly on your device.
+- **Zero Telemetry**: GEMUX has no analytics, crash-reporting SDKs, ads, accounts, or cloud sync. File management, terminal, X11, and `zcrypt` run 100% locally; the only outbound HTTPS requests are optional cached icon fetches in **Market** and APT repository downloads you explicitly trigger.
 - **Encrypted Files Are Never Cached**: `zcrypt` files (AES-256-GCM + scrypt `N=16384, r=8, p=1`, with encrypted filenames and contents) are **strictly excluded** from GEMUX's SQLite directory/thumbnail cache and media thumbnailers.
 - **Ephemeral Peek Mode**: Viewing an encrypted photo, video, PDF, or text file with **Peek (Ephemeral)** decrypts only to a private `0700` temp directory inside Termux (`$PREFIX/tmp/.gemux_peek`, invisible to Android MediaStore/gallery apps) while leaving the original encrypted file untouched on disk. The temporary file is wiped immediately when you swipe away, close preview, tap the wipe badge, background GEMUX, or lock your screen.
 - **Auto-Lock Queue (RAM-Only Keys)**: When decrypting files or folders in place, **Auto-re-encrypt on exit** is armed by default. Decrypted output paths and passphrases are held **only in RAM** (`CharArray`, never written to disk or SharedPreferences). When you leave GEMUX (`onStop`), lock your screen (`ACTION_SCREEN_OFF`), or tap **Lock Now**, re-encryption is dispatched to the Termux bridge process so it completes reliably even if Android freezes the UI, and the in-memory `CharArray` is immediately zeroed out.
@@ -149,6 +149,7 @@ pkg install -y geany gpicview chromium vlc
 3. Wait for the top status badge to turn **`LIVE :0`**.
 4. Open **Apps** to launch any Linux desktop app, or switch directly to **Terminal**, **Files**, or **Windows**.
 5. **Tips**:
+   - *(Optional — for `termux-open` / `termux-open-url`)*: In **System → Setup Guide**, tap **Termux Overlay Settings** and allow **Termux** to **Display over other apps** so commands launched from GEMUX's terminal can open external Android apps while Termux is in the background.
    - Long-press any file inside the full-screen preview to open its context menu (Info, Copy Path, Rename, Encrypt/Decrypt, Open in Thunar, Delete).
    - Press **Back** twice quickly to exit GEMUX cleanly.
 
@@ -179,6 +180,10 @@ pkg install -y geany gpicview chromium vlc
 │   │   ├── TguiShellUi.kt       # 5-tab Braun-minimalist UI, Dynamic Setup Guide, & System tab
 │   │   ├── TguiTheme.kt         # Light/Dark/System industrial color tokens & typography
 │   │   ├── TguiComponents.kt    # Custom Braun controls (TextField, Checkbox, Dialog, ActionSheet, Fader)
+│   │   ├── TguiExtraKeysBar.kt  # 2-row hold-to-repeat extra keys bar with 3-state CTRL/ALT modifiers
+│   │   ├── MarketScreen.kt      # Termux Package Manager (Market) catalog, filters, & job status bar
+│   │   ├── MarketSheets.kt      # Package detail sheet (metadata, SHA-256, repo/recipe links) & live APT logs
+│   │   ├── MarketIconLoader.kt  # Multi-layer Market icon resolver (local, Flathub/CDN, favicon, monogram)
 │   │   ├── TerminalScreen.kt    # Native PTY terminal UI (JetBrains Mono Nerd Font)
 │   │   ├── FileManagerScreen.kt # Fast Termux file manager (list/grid, zoom, sort, Auto-Lock bar)
 │   │   ├── FilePreviewScreen.kt # Full-screen viewer (auto-hide HUD, long-press menu, Ephemeral Peek)
@@ -187,7 +192,7 @@ pkg install -y geany gpicview chromium vlc
 │   │   └── TguiState.kt         # App state, RAM-only AutoLockQueue, & environment detection
 │   ├── build.gradle.kts         # Dynamic versionName/versionCode + JKS release signing
 │   └── proguard-rules.pro       # R8 keep rules for X11 CmdEntryPoint, JNI, & Terminal
-├── lorie/                       # Embedded termux-x11 X server, TermuxBridge, & Zcrypt v1 engine
+├── lorie/                       # Embedded termux-x11 X server, TermuxBridge, TermuxPackages, Zcrypt v1, & Termux CMake toolchain
 ├── shell-loader/                # Native X11 shell loader & stub module
 ├── .github/workflows/
 │   ├── ci.yml                   # Push/PR debug build check + automatic old artifact pruning
@@ -228,6 +233,43 @@ pkg install -y geany gpicview chromium vlc
    ```bash
    adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```
+
+### Build on Termux (ARM64 / On-Device)
+
+GEMUX can also be compiled directly on an `arm64-v8a` Android device inside Termux—including the native `:lorie` (`libXlorie.so`) X11 server—without affecting desktop or CI builds. When Termux is detected, `lorie/build.gradle` automatically switches CMake to `lorie/src/main/cpp/termux-toolchain.cmake` (overrideable via `-PgemuxTermuxToolchain=true|false`).
+
+1. **Install native Termux build packages**:
+   ```bash
+   pkg update -y && pkg install -y openjdk-21 clang cmake ninja bison patch aapt2 aidl git
+   ```
+
+2. **Install the Android SDK components** (`ANDROID_HOME=~/android-sdk`):
+   - `platforms;android-36`
+   - `build-tools;36.0.0`
+   - `ndk;28.2.13676358`
+
+3. **Wire native ARM64 `aidl`, `aapt2`, and `cmake`**:
+   - Replace the x86_64 `aidl` in build-tools with Termux's native binary:
+     ```bash
+     ln -sf "$PREFIX/bin/aidl" "$ANDROID_HOME/build-tools/36.0.0/aidl"
+     ```
+   - Point Gradle to Termux's native `aapt2` in `~/.gradle/gradle.properties`:
+     ```properties
+     android.aapt2FromMavenOverride=/data/data/com.termux/files/usr/bin/aapt2
+     ```
+   - Point AGP to Termux's native `cmake` & `ninja` in `local.properties` (git-ignored):
+     ```properties
+     sdk.dir=/data/data/com.termux/files/home/android-sdk
+     cmake.dir=/data/data/com.termux/files/usr
+     ```
+
+4. **Build the Debug APK**:
+   ```bash
+   export ANDROID_HOME="$HOME/android-sdk"
+   export JAVA_HOME="$PREFIX/lib/jvm/java-21-openjdk"
+   ./gradlew :app:assembleDebug --no-configuration-cache --console=plain --max-workers=2
+   ```
+   Output: `app/build/outputs/apk/debug/app-debug.apk`
 
 ---
 

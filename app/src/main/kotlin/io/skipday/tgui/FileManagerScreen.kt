@@ -990,7 +990,7 @@ private fun FileListRow(
     var menuOpen by remember { mutableStateOf(false) }
     val thumb = rememberFileThumbnail(entry, state)
     val isVideo = !entry.isDir && classifyFile(entry) == PreviewKind.VIDEO
-    val df = remember { SimpleDateFormat("MMM d, HH:mm", Locale.ROOT) }
+    val df = remember { SimpleDateFormat("MMM d, HH:mm", Locale.ENGLISH) }
 
     Row(
         modifier = Modifier

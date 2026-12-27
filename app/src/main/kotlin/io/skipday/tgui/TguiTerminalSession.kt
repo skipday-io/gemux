@@ -3,7 +3,9 @@ package io.skipday.tgui
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
+import com.termux.terminal.KeyHandler
 import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalOutput
 import com.termux.terminal.TerminalSession
@@ -14,6 +16,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class TguiTerminalSession(
     val id: String,
@@ -27,11 +30,14 @@ class TguiTerminalSession(
     private val onDirty: () -> Unit,
     private val onTitleChanged: (String) -> Unit,
     private val onExited: () -> Unit,
+    private val onCopyToClipboard: (String) -> Unit = {},
+    private val onBell: () -> Unit = {},
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val writeExecutor = Executors.newSingleThreadExecutor()
     private val closed = AtomicBoolean(false)
     private val dirtyScheduled = AtomicBoolean(false)
+    private val lastBellAtMs = AtomicLong(0L)
     val lock = Any()
 
     @Volatile
@@ -64,9 +70,22 @@ class TguiTerminalSession(
             mainHandler.post { onTitleChanged(t) }
         }
 
-        override fun onCopyTextToClipboard(text: String?) {}
+        override fun onCopyTextToClipboard(text: String?) {
+            if (!text.isNullOrEmpty()) {
+                mainHandler.post { onCopyToClipboard(text) }
+            }
+        }
+
         override fun onPasteTextFromClipboard() {}
-        override fun onBell() {}
+
+        override fun onBell() {
+            val now = SystemClock.uptimeMillis()
+            val prev = lastBellAtMs.get()
+            if (now - prev >= 120L && lastBellAtMs.compareAndSet(prev, now)) {
+                mainHandler.post { onBell() }
+            }
+        }
+
         override fun onColorsChanged() {
             scheduleDirty()
         }
@@ -118,6 +137,10 @@ class TguiTerminalSession(
         } catch (_: Throwable) {
         } finally {
             alive = false
+            // Release server-side PTY descriptor in TermuxBridge when shell exits naturally
+            if (!closed.get()) {
+                try { rpc.closeTerminal(pid) } catch (_: Throwable) {}
+            }
             synchronized(lock) {
                 val msg = "\r\n\u001b[2m[Process exited]\u001b[0m\r\n".toByteArray(StandardCharsets.UTF_8)
                 emulator.append(msg, msg.size)
@@ -149,6 +172,87 @@ class TguiTerminalSession(
     fun sendBytes(bytes: ByteArray) {
         if (bytes.isEmpty() || closed.get()) return
         terminalOutput.write(bytes, 0, bytes.size)
+    }
+
+    /**
+     * Bracketed-paste-aware paste (DECSET 2004). Strips ESC/C1 control chars,
+     * normalizes newlines to CR, and wraps with \e[200~...\e[201~ when enabled.
+     */
+    fun paste(text: String) {
+        if (text.isEmpty() || closed.get()) return
+        synchronized(lock) {
+            emulator.paste(text)
+        }
+    }
+
+    /**
+     * Encodes an extra key with active Ctrl/Alt modifiers and current DECCKM/DECPAM modes,
+     * matching Termux's KeyHandler behavior.
+     */
+    fun sendExtraKey(key: TguiExtraKey, ctrl: Boolean, alt: Boolean) {
+        if (closed.get() || key.isModifier) return
+        val effectiveCtrl = ctrl || key.ctrlKey
+        var mod = 0
+        if (effectiveCtrl) mod = mod or KeyHandler.KEYMOD_CTRL
+        if (alt) mod = mod or KeyHandler.KEYMOD_ALT
+
+        if (key.androidKeyCode != 0) {
+            val code = synchronized(lock) {
+                KeyHandler.getCode(
+                    key.androidKeyCode,
+                    mod,
+                    emulator.isCursorKeysApplicationMode,
+                    emulator.isKeypadApplicationMode,
+                )
+            }
+            if (code != null) {
+                // Alt+Tab / Alt+Esc are not prefixed by KeyHandler; honor Alt explicitly
+                if (alt && (key == TguiExtraKey.TAB || key == TguiExtraKey.ESC)) {
+                    sendText("\u001b$code")
+                } else {
+                    sendText(code)
+                }
+                return
+            }
+        }
+
+        val byteVal = key.terminalByte
+        if (byteVal != null) {
+            if (alt && byteVal != 0x1b.toByte()) {
+                sendBytes(byteArrayOf(0x1b, byteVal))
+            } else {
+                sendBytes(byteArrayOf(byteVal))
+            }
+            return
+        }
+
+        val txt = key.terminalText ?: return
+        if (effectiveCtrl || alt) {
+            for (ch in txt) {
+                val code = if (effectiveCtrl) {
+                    when {
+                        ch in 'a'..'z' -> ch.code - 'a'.code + 1
+                        ch in 'A'..'Z' -> ch.code - 'A'.code + 1
+                        ch == '/' || ch == '_' || ch == '-' -> 31
+                        ch == '[' -> 27
+                        ch == '\\' -> 28
+                        ch == ']' -> 29
+                        ch == '^' -> 30
+                        ch == ' ' -> 0
+                        else -> ch.code
+                    }
+                } else {
+                    ch.code
+                }
+                if (alt) {
+                    sendBytes(byteArrayOf(0x1b, code.toByte()))
+                } else {
+                    sendBytes(byteArrayOf(code.toByte()))
+                }
+            }
+        } else {
+            sendText(txt)
+        }
     }
 
     fun resize(cols: Int, rows: Int, cellW: Int, cellH: Int) {

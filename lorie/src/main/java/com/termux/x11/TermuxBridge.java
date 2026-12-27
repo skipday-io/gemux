@@ -1,5 +1,8 @@
 package com.termux.x11;
 
+import android.app.AppOpsManager;
+import android.content.Context;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.system.Os;
@@ -140,6 +143,14 @@ final class TermuxBridge {
                     return handleSetX11Theme(req).toString();
                 case "setMobileMode":
                     return handleSetMobileMode(req).toString();
+                case "pkgCatalog":
+                    return TermuxPackages.handlePkgCatalog(req).toString();
+                case "pkgJobStart":
+                    return TermuxPackages.handlePkgJobStart(req).toString();
+                case "pkgJobPoll":
+                    return TermuxPackages.handlePkgJobPoll(req).toString();
+                case "pkgJobCancel":
+                    return TermuxPackages.handlePkgJobCancel(req).toString();
                 default:
                     return err("Unknown action: " + action).toString();
             }
@@ -300,6 +311,8 @@ final class TermuxBridge {
         res.put("tmuxAvailable", cmdExists("tmux"));
         res.put("terminalAvailable", cmdExists("xfce4-terminal"));
         res.put("thunarAvailable", cmdExists("thunar"));
+        res.put("termuxDrawOverApps", checkTermuxDrawOverApps());
+        res.put("bridgeApkPath", envOr("CLASSPATH", ""));
 
         // Read MemTotal / MemAvailable from /proc/meminfo
         try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream("/proc/meminfo")))) {
@@ -314,6 +327,26 @@ final class TermuxBridge {
         } catch (Throwable ignored) {}
 
         return res;
+    }
+
+    private static boolean checkTermuxDrawOverApps() {
+        try {
+            Context ctx = CmdEntryPoint.ctx;
+            if (ctx == null) return false;
+            AppOpsManager appOps = (AppOpsManager) ctx.getSystemService(Context.APP_OPS_SERVICE);
+            if (appOps == null) return false;
+            int uid = Os.getuid();
+            int mode;
+            if (Build.VERSION.SDK_INT >= 29) {
+                mode = appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, uid, "com.termux");
+            } else {
+                //noinspection deprecation
+                mode = appOps.checkOpNoThrow(AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW, uid, "com.termux");
+            }
+            return mode == AppOpsManager.MODE_ALLOWED;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static long parseKb(String line) {
@@ -907,24 +940,37 @@ final class TermuxBridge {
             String workDir = (cwd != null && !cwd.isEmpty() && new File(cwd).isDirectory()) ? cwd : home;
 
             Map<String, String> envMap = new HashMap<>(System.getenv());
+            // Strip CmdEntryPoint / nohup launcher artifacts so Java/Gradle/shell tools behave like stock Termux
+            envMap.remove("CLASSPATH");
+            envMap.remove("SHLVL");
+            envMap.remove("_");
+            envMap.remove("OLDPWD");
+
             envMap.put("HOME", home);
             envMap.put("PREFIX", prefix);
+            envMap.put("PWD", workDir);
             envMap.put("SHELL", shellPath);
             envMap.put("TERM", "xterm-256color");
             envMap.put("COLORTERM", "truecolor");
             envMap.put("LANG", "en_US.UTF-8");
             envMap.put("TMPDIR", prefix + "/tmp");
             envMap.put("DISPLAY", displayName());
-            String curPath = envMap.get("PATH");
-            String basePath = prefix + "/bin:" + prefix + "/bin/applets";
-            if (curPath == null || curPath.isEmpty()) {
-                envMap.put("PATH", basePath + ":/system/bin:/system/xbin");
-            } else if (!curPath.contains(prefix + "/bin")) {
-                envMap.put("PATH", basePath + ":" + curPath);
+            if (!envMap.containsKey("TERMUX_MAIN_PACKAGE_FORMAT")) {
+                envMap.put("TERMUX_MAIN_PACKAGE_FORMAT", "debian");
             }
-            File execLib = new File(prefix + "/lib/libtermux-exec.so");
-            if (execLib.exists()) {
-                envMap.put("LD_PRELOAD", execLib.getAbsolutePath());
+            String curPath = envMap.get("PATH");
+            String prefixBin = prefix + "/bin";
+            if (curPath == null || curPath.isEmpty()) {
+                envMap.put("PATH", prefixBin);
+            } else if (!curPath.contains(prefixBin)) {
+                envMap.put("PATH", prefixBin + ":" + curPath);
+            }
+            File ldPreloadLib = new File(prefix + "/lib/libtermux-exec-ld-preload.so");
+            File fallbackExecLib = new File(prefix + "/lib/libtermux-exec.so");
+            if (ldPreloadLib.exists()) {
+                envMap.put("LD_PRELOAD", ldPreloadLib.getAbsolutePath());
+            } else if (fallbackExecLib.exists()) {
+                envMap.put("LD_PRELOAD", fallbackExecLib.getAbsolutePath());
             }
 
             List<String> envList = new ArrayList<>();

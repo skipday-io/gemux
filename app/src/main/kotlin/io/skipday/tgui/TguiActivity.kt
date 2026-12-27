@@ -189,6 +189,22 @@ class TguiActivity : MainActivity() {
         }
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        @Suppress("DEPRECATION")
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1001 && ::shellState.isInitialized) {
+            shellState.refreshSetupStatus()
+            if (shellState.runCommandGranted && !shellState.connected) {
+                shellState.startTermuxSession()
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         if (::shellState.isInitialized) {

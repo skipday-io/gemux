@@ -24,6 +24,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -706,8 +707,8 @@ fun TguiDialog(
         val density = LocalDensity.current
         val imeVisible = WindowInsets.ime.getBottom(density) > 0
         val rootView = LocalView.current.rootView
-        var dlgCtrl by remember { mutableStateOf(false) }
-        var dlgAlt by remember { mutableStateOf(false) }
+        var dlgCtrl by remember { mutableStateOf(ExtraModifierState.OFF) }
+        var dlgAlt by remember { mutableStateOf(ExtraModifierState.OFF) }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -791,21 +792,21 @@ fun TguiDialog(
             }
             if (imeVisible) {
                 TguiExtraKeysBar(
-                    ctrlArmed = dlgCtrl,
-                    altArmed = dlgAlt,
-                    onToggleCtrl = { dlgCtrl = !dlgCtrl },
-                    onToggleAlt = { dlgAlt = !dlgAlt },
+                    ctrlState = dlgCtrl,
+                    altState = dlgAlt,
+                    onCtrlStateChange = { dlgCtrl = it },
+                    onAltStateChange = { dlgAlt = it },
                     onKey = { key ->
                         dispatchExtraKeyToView(
                             rootView = rootView,
                             key = key,
-                            ctrlArmed = dlgCtrl,
-                            altArmed = dlgAlt,
+                            ctrlArmed = dlgCtrl.isActive,
+                            altArmed = dlgAlt.isActive,
                         )
-                        if (!key.isModifier && (dlgCtrl || dlgAlt)) {
-                            dlgCtrl = false
-                            dlgAlt = false
-                        }
+                    },
+                    onKeyBurstFinished = {
+                        dlgCtrl = dlgCtrl.afterKeyConsumed()
+                        dlgAlt = dlgAlt.afterKeyConsumed()
                     },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -832,24 +833,31 @@ fun TguiActionSheet(
         ),
     ) {
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val safeBottom = if (navBottom > 12.dp) navBottom + 10.dp else 60.dp
+        val safeBottom = if (navBottom > 12.dp) navBottom + 12.dp else 64.dp
+        val sheetShape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bottomStart = 0.dp, bottomEnd = 0.dp)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight()
                 .statusBarsPadding()
-                .padding(bottom = safeBottom)
-                .clickable(onClick = onDismiss),
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
             contentAlignment = Alignment.BottomCenter,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                    .clip(TguiCorner)
+                    .clip(sheetShape)
                     .background(p.surface)
-                    .border(1.dp, p.borderStrong, TguiCorner)
-                    .clickable(enabled = false) {},
+                    .border(1.dp, p.borderStrong, sheetShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
             ) {
                 Row(
                     modifier = Modifier
@@ -894,9 +902,10 @@ fun TguiActionSheet(
                         .fillMaxWidth()
                         .weight(1f, fill = false)
                         .verticalScroll(rememberScrollState())
-                        .padding(bottom = 6.dp),
+                        .padding(bottom = 8.dp),
                     content = content,
                 )
+                Spacer(modifier = Modifier.fillMaxWidth().height(safeBottom))
             }
         }
     }
@@ -945,164 +954,5 @@ fun TguiActionRow(
             }
         }
         Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border.copy(alpha = 0.5f)))
-    }
-}
-
-
-enum class TguiExtraKey(
-    val label: String,
-    val isModifier: Boolean = false,
-    val terminalText: String? = null,
-    val terminalByte: Byte? = null,
-    val androidKeyCode: Int = 0,
-    val ctrlKey: Boolean = false,
-    val isSymbol: Boolean = false,
-) {
-    ESC("ESC", terminalByte = 0x1b, androidKeyCode = android.view.KeyEvent.KEYCODE_ESCAPE),
-    TAB("↹", terminalByte = 0x09, androidKeyCode = android.view.KeyEvent.KEYCODE_TAB, isSymbol = true),
-    CTRL("CTRL", isModifier = true),
-    ALT("ALT", isModifier = true),
-    CTRL_C("^C", terminalByte = 0x03, androidKeyCode = android.view.KeyEvent.KEYCODE_C, ctrlKey = true),
-    LEFT("←", terminalText = "\u001b[D", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_LEFT, isSymbol = true),
-    DOWN("↓", terminalText = "\u001b[B", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_DOWN, isSymbol = true),
-    UP("↑", terminalText = "\u001b[A", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_UP, isSymbol = true),
-    RIGHT("→", terminalText = "\u001b[C", androidKeyCode = android.view.KeyEvent.KEYCODE_DPAD_RIGHT, isSymbol = true),
-    SLASH("/", terminalText = "/", isSymbol = true),
-    PIPE("|", terminalText = "|", isSymbol = true),
-    DASH("—", terminalText = "-", isSymbol = true),
-    TILDE("~", terminalText = "~", isSymbol = true),
-    HOME("HOME", terminalText = "\u001b[H", androidKeyCode = android.view.KeyEvent.KEYCODE_MOVE_HOME),
-    END("END", terminalText = "\u001b[F", androidKeyCode = android.view.KeyEvent.KEYCODE_MOVE_END),
-    PGUP("PGUP", terminalText = "\u001b[5~", androidKeyCode = android.view.KeyEvent.KEYCODE_PAGE_UP),
-    PGDN("PGDN", terminalText = "\u001b[6~", androidKeyCode = android.view.KeyEvent.KEYCODE_PAGE_DOWN),
-}
-
-private val TguiExtraKeyRows = listOf(
-    listOf(
-        TguiExtraKey.ESC,
-        TguiExtraKey.SLASH,
-        TguiExtraKey.DASH,
-        TguiExtraKey.HOME,
-        TguiExtraKey.UP,
-        TguiExtraKey.END,
-        TguiExtraKey.PGUP,
-    ),
-    listOf(
-        TguiExtraKey.TAB,
-        TguiExtraKey.CTRL,
-        TguiExtraKey.ALT,
-        TguiExtraKey.LEFT,
-        TguiExtraKey.DOWN,
-        TguiExtraKey.RIGHT,
-        TguiExtraKey.PGDN,
-    ),
-)
-
-@Composable
-fun TguiExtraKeysBar(
-    ctrlArmed: Boolean,
-    altArmed: Boolean,
-    onToggleCtrl: () -> Unit,
-    onToggleAlt: () -> Unit,
-    onKey: (TguiExtraKey) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val p = LocalTguiPalette.current
-    Column(modifier = modifier.fillMaxWidth().background(p.surface)) {
-        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border))
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            TguiExtraKeyRows.forEach { rowKeys ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    rowKeys.forEach { key ->
-                        val active = when (key) {
-                            TguiExtraKey.CTRL -> ctrlArmed
-                            TguiExtraKey.ALT -> altArmed
-                            else -> false
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(34.dp)
-                                .clip(TguiCornerTight)
-                                .background(if (active) p.accent else p.surfaceSubtle)
-                                .border(1.dp, if (active) p.accent else p.border, TguiCornerTight)
-                                .clickable {
-                                    when (key) {
-                                        TguiExtraKey.CTRL -> onToggleCtrl()
-                                        TguiExtraKey.ALT -> onToggleAlt()
-                                        else -> onKey(key)
-                                    }
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = key.label,
-                                fontFamily = JetBrainsMonoFont,
-                                fontSize = if (key.isSymbol) 13.sp else 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (active) p.onAccent else p.ink,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border))
-    }
-}
-
-
-fun dispatchExtraKeyToView(
-    rootView: android.view.View,
-    key: TguiExtraKey,
-    ctrlArmed: Boolean = false,
-    altArmed: Boolean = false,
-) {
-    val target = rootView.findFocus() ?: rootView
-    val now = android.os.SystemClock.uptimeMillis()
-    var meta = 0
-    if (key.ctrlKey || ctrlArmed) {
-        meta = meta or android.view.KeyEvent.META_CTRL_ON or android.view.KeyEvent.META_CTRL_LEFT_ON
-    }
-    if (altArmed) {
-        meta = meta or android.view.KeyEvent.META_ALT_ON or android.view.KeyEvent.META_ALT_LEFT_ON
-    }
-    if (key.androidKeyCode != 0) {
-        val down = android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, key.androidKeyCode, 0, meta)
-        val up = android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_UP, key.androidKeyCode, 0, meta)
-        if (!target.dispatchKeyEvent(down)) rootView.dispatchKeyEvent(down)
-        if (!target.dispatchKeyEvent(up)) rootView.dispatchKeyEvent(up)
-        return
-    }
-    val txt = key.terminalText ?: return
-    val kcm = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
-    val events = kcm.getEvents(txt.toCharArray())
-    if (events != null && events.isNotEmpty()) {
-        for (ev in events) {
-            val evWithMeta = if (meta != 0) {
-                android.view.KeyEvent(
-                    now,
-                    now,
-                    ev.action,
-                    ev.keyCode,
-                    ev.repeatCount,
-                    ev.metaState or meta,
-                )
-            } else {
-                ev
-            }
-            if (!target.dispatchKeyEvent(evWithMeta)) rootView.dispatchKeyEvent(evWithMeta)
-        }
     }
 }

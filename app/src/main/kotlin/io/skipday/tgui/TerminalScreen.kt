@@ -1,5 +1,7 @@
 package io.skipday.tgui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -33,7 +35,9 @@ import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.CropSquare
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.TextDecrease
 import androidx.compose.material.icons.outlined.TextIncrease
@@ -59,6 +63,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
@@ -83,6 +88,8 @@ fun TerminalTab(state: TguiState) {
     var tabMenuSession by remember { mutableStateOf<TguiTerminalSession?>(null) }
     var canvasMenuSession by remember { mutableStateOf<TguiTerminalSession?>(null) }
     var clearSelectionTick by remember { mutableIntStateOf(0) }
+    var scrollToBottomTick by remember { mutableIntStateOf(0) }
+    var toggleKeyboardTick by remember { mutableIntStateOf(0) }
 
     // Auto-open first terminal session once connected
     LaunchedEffect(state.connected, state.terminalSessions.size) {
@@ -196,11 +203,15 @@ fun TerminalTab(state: TguiState) {
             SmallTermIconBtn(Icons.Outlined.TextIncrease, "Larger") {
                 state.setTerminalFont(state.terminalFontSp + 1f)
             }
+            SmallTermIconBtn(Icons.Outlined.Keyboard, "Keyboard") {
+                toggleKeyboardTick++
+            }
             SmallTermIconBtn(Icons.Outlined.ContentPaste, "Paste") {
                 clearSelectionTick++
+                scrollToBottomTick++
                 val clip = clipboard.getText()?.text
                 if (!clip.isNullOrEmpty()) {
-                    activeSession?.sendText(clip)
+                    activeSession?.paste(clip)
                 }
             }
         }
@@ -236,6 +247,8 @@ fun TerminalTab(state: TguiState) {
                     isGrid = false,
                     isFocused = true,
                     clearSelectionTick = clearSelectionTick,
+                    scrollToBottomTick = scrollToBottomTick,
+                    toggleKeyboardTick = toggleKeyboardTick,
                     onFocus = { state.focusTerminalSession(activeSession.id) },
                     onOpenMoreSheet = { canvasMenuSession = activeSession },
                     modifier = Modifier.fillMaxSize(),
@@ -269,6 +282,8 @@ fun TerminalTab(state: TguiState) {
                                     isGrid = true,
                                     isFocused = isFocused,
                                     clearSelectionTick = clearSelectionTick,
+                                    scrollToBottomTick = scrollToBottomTick,
+                                    toggleKeyboardTick = toggleKeyboardTick,
                                     onFocus = { state.focusTerminalSession(sess.id) },
                                     onOpenMoreSheet = { canvasMenuSession = sess },
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -283,25 +298,24 @@ fun TerminalTab(state: TguiState) {
             }
         }
 
-        // Reusable Braun Extra Keys Bar
+        // Reusable Braun Extra Keys Bar (long-press repeat + 3-state modifiers + DECCKM/xterm encoding)
         if (activeSession != null && state.showTerminalExtraKeys) {
             TguiExtraKeysBar(
-                ctrlArmed = state.extraKeysCtrlArmed,
-                altArmed = state.extraKeysAltArmed,
-                onToggleCtrl = { state.extraKeysCtrlArmed = !state.extraKeysCtrlArmed },
-                onToggleAlt = { state.extraKeysAltArmed = !state.extraKeysAltArmed },
+                ctrlState = state.extraKeysCtrlState,
+                altState = state.extraKeysAltState,
+                onCtrlStateChange = { state.extraKeysCtrlState = it },
+                onAltStateChange = { state.extraKeysAltState = it },
                 onKey = { key ->
                     clearSelectionTick++
-                    val bytes = key.terminalByte
-                    val txt = key.terminalText
-                    when {
-                        bytes != null -> activeSession.sendBytes(byteArrayOf(bytes))
-                        txt != null -> activeSession.sendText(txt)
-                    }
-                    if (!key.isModifier && (state.extraKeysCtrlArmed || state.extraKeysAltArmed)) {
-                        state.extraKeysCtrlArmed = false
-                        state.extraKeysAltArmed = false
-                    }
+                    scrollToBottomTick++
+                    activeSession.sendExtraKey(
+                        key = key,
+                        ctrl = state.extraKeysCtrlState.isActive,
+                        alt = state.extraKeysAltState.isActive,
+                    )
+                },
+                onKeyBurstFinished = {
+                    state.consumeOneShotExtraModifiers()
                 },
             )
         }
@@ -399,7 +413,7 @@ fun TerminalTab(state: TguiState) {
                     canvasMenuSession = null
                     val clip = clipboard.getText()?.text
                     if (!clip.isNullOrEmpty()) {
-                        sess.sendText(clip)
+                        sess.paste(clip)
                     } else {
                         state.showToast("Clipboard is empty")
                     }
@@ -519,11 +533,14 @@ private fun TerminalPane(
     isGrid: Boolean,
     isFocused: Boolean,
     clearSelectionTick: Int,
+    scrollToBottomTick: Int,
+    toggleKeyboardTick: Int,
     onFocus: () -> Unit,
     onOpenMoreSheet: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val p = LocalTguiPalette.current
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val tick = state.terminalRenderTick
     val borderMod = if (isGrid) {
@@ -538,6 +555,7 @@ private fun TerminalPane(
     var canvasViewRef by remember(session.id) { mutableStateOf<TerminalCanvasView?>(null) }
     var contextMenuAnchor by remember(session.id) { mutableStateOf<TerminalContextMenuAnchor?>(null) }
     var selectionActive by remember(session.id) { mutableStateOf(false) }
+    var scrolledUpRows by remember(session.id) { mutableIntStateOf(0) }
 
     LaunchedEffect(isFocused) {
         if (!isFocused) {
@@ -548,6 +566,18 @@ private fun TerminalPane(
     LaunchedEffect(clearSelectionTick) {
         if (clearSelectionTick > 0) {
             canvasViewRef?.clearSelection()
+        }
+    }
+
+    LaunchedEffect(scrollToBottomTick) {
+        if (scrollToBottomTick > 0 && isFocused) {
+            canvasViewRef?.scrollToBottom()
+        }
+    }
+
+    LaunchedEffect(toggleKeyboardTick) {
+        if (toggleKeyboardTick > 0 && isFocused) {
+            canvasViewRef?.toggleSoftKeyboard()
         }
     }
 
@@ -571,14 +601,13 @@ private fun TerminalPane(
                         this.session = session
                         this.darkTheme = isDark
                         this.fontSizeSp = state.terminalFontSp
-                        this.onModifierConsumed = {
-                            state.extraKeysCtrlArmed = false
-                            state.extraKeysAltArmed = false
-                        }
+                        this.paneFocused = isFocused
+                        this.onModifierConsumed = { state.consumeOneShotExtraModifiers() }
                         this.onFontSizeChanged = { sp -> state.setTerminalFont(sp) }
                         this.onTapFocus = onFocus
                         this.onContextMenuChanged = { anchor -> contextMenuAnchor = anchor }
                         this.onSelectionActiveChanged = { active -> selectionActive = active }
+                        this.onScrolledUpRowsChanged = { rowsUp -> scrolledUpRows = rowsUp }
                         canvasViewRef = this
                     }
                 },
@@ -590,21 +619,70 @@ private fun TerminalPane(
                         view.session = session
                     }
                     view.darkTheme = isDark
+                    view.paneFocused = isFocused
                     view.fontSizeSp = state.terminalFontSp
-                    view.ctrlArmed = if (isFocused) state.extraKeysCtrlArmed else false
-                    view.altArmed = if (isFocused) state.extraKeysAltArmed else false
+                    view.ctrlArmed = if (isFocused) state.extraKeysCtrlState.isActive else false
+                    view.altArmed = if (isFocused) state.extraKeysAltState.isActive else false
+                    view.ctrlLocked = if (isFocused) state.extraKeysCtrlState.isLocked else false
+                    view.altLocked = if (isFocused) state.extraKeysAltState.isLocked else false
                     view.onTapFocus = onFocus
                     view.onContextMenuChanged = { anchor -> contextMenuAnchor = anchor }
                     view.onSelectionActiveChanged = { active -> selectionActive = active }
+                    view.onScrolledUpRowsChanged = { rowsUp -> scrolledUpRows = rowsUp }
                     view.invalidate()
                 },
             )
         }
 
+        if (scrolledUpRows > 0 && contextMenuAnchor == null) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp)
+                    .shadow(elevation = 4.dp, shape = TguiCorner)
+                    .clip(TguiCorner)
+                    .background(p.surfaceElevated)
+                    .border(1.dp, p.accent, TguiCorner)
+                    .clickable { canvasViewRef?.scrollToBottom() }
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ArrowDownward,
+                    contentDescription = "Scroll to bottom",
+                    modifier = Modifier.size(12.dp),
+                    tint = p.accent,
+                )
+                Text(
+                    text = "$scrolledUpRows",
+                    fontFamily = JetBrainsMonoFont,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = p.ink,
+                )
+            }
+        }
+
         contextMenuAnchor?.let { anchor ->
+            val detectedUrl = remember(anchor.selectedText) { extractFirstUrl(anchor.selectedText) }
             TerminalFloatingContextMenu(
                 anchor = anchor,
                 compact = isGrid,
+                detectedUrl = detectedUrl,
+                onOpenUrl = detectedUrl?.let { url ->
+                    {
+                        canvasViewRef?.clearSelection()
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }.onFailure {
+                            state.showToast("Cannot open URL")
+                        }
+                    }
+                },
                 onCopy = {
                     val text = canvasViewRef?.getSelectedText().orEmpty().ifEmpty { anchor.selectedText }
                     canvasViewRef?.clearSelection()
@@ -619,7 +697,7 @@ private fun TerminalPane(
                     canvasViewRef?.clearSelection()
                     val clip = clipboard.getText()?.text
                     if (!clip.isNullOrEmpty()) {
-                        session.sendText(clip)
+                        session.paste(clip)
                     } else {
                         state.showToast("Clipboard is empty")
                     }
@@ -633,10 +711,20 @@ private fun TerminalPane(
     }
 }
 
+private val TERMINAL_URL_REGEX = Regex("""https?://[^\s<>"'\])}>]+""", RegexOption.IGNORE_CASE)
+
+private fun extractFirstUrl(text: String): String? {
+    if (text.isBlank()) return null
+    val match = TERMINAL_URL_REGEX.find(text) ?: return null
+    return match.value.trimEnd('.', ',', ';', ':')
+}
+
 @Composable
 private fun TerminalFloatingContextMenu(
     anchor: TerminalContextMenuAnchor,
     compact: Boolean,
+    detectedUrl: String?,
+    onOpenUrl: (() -> Unit)?,
     onCopy: () -> Unit,
     onPaste: () -> Unit,
     onMore: () -> Unit,
@@ -699,6 +787,21 @@ private fun TerminalFloatingContextMenu(
                     .height(dividerHeight)
                     .background(p.border),
             )
+            if (detectedUrl != null && onOpenUrl != null) {
+                FloatingContextAction(
+                    icon = Icons.Outlined.OpenInNew,
+                    label = "Open",
+                    accent = true,
+                    compact = compact,
+                    onClick = onOpenUrl,
+                )
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(dividerHeight)
+                        .background(p.border),
+                )
+            }
         }
         FloatingContextAction(
             icon = Icons.Outlined.ContentPaste,

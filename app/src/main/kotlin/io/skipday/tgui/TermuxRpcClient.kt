@@ -21,6 +21,8 @@ data class TermuxStatus(
     val thunarAvailable: Boolean = false,
     val memUsedMb: Long = 0,
     val memTotalMb: Long = 0,
+    val termuxDrawOverApps: Boolean = false,
+    val bridgeApkPath: String = "",
 )
 
 data class DesktopApp(
@@ -130,6 +132,50 @@ data class ZcryptPeekResult(
     val size: Long,
 )
 
+data class MarketPackage(
+    val name: String,
+    val version: String,
+    val installedVersion: String = "",
+    val repo: String = "main",
+    val section: String = "",
+    val summary: String = "",
+    val description: String = "",
+    val homepage: String = "",
+    val maintainer: String = "",
+    val architecture: String = "",
+    val dependsList: String = "",
+    val sha256: String = "",
+    val filename: String = "",
+    val downloadSizeBytes: Long = 0L,
+    val installedSizeKb: Long = 0L,
+    val dependsCount: Int = 0,
+    val installed: Boolean = false,
+    val upgradable: Boolean = false,
+)
+
+data class PackageCatalogResult(
+    val x11RepoEnabled: Boolean,
+    val installedCount: Int,
+    val upgradableCount: Int,
+    val packages: List<MarketPackage>,
+)
+
+data class PackageJobState(
+    val id: String,
+    val action: String,
+    val packages: List<String>,
+    val label: String,
+    val running: Boolean = true,
+    val exitCode: Int = -1,
+)
+
+data class PackageJobPollResult(
+    val running: Boolean,
+    val exitCode: Int,
+    val totalLines: Int,
+    val lines: List<String>,
+)
+
 class TermuxRpcClient(private val serviceProvider: () -> ICmdEntryInterface?) {
 
     private suspend fun call(action: String, payload: JSONObject = JSONObject()): Result<JSONObject> =
@@ -175,6 +221,8 @@ class TermuxRpcClient(private val serviceProvider: () -> ICmdEntryInterface?) {
             thunarAvailable = o.optBoolean("thunarAvailable"),
             memUsedMb = o.optLong("memUsedMb"),
             memTotalMb = o.optLong("memTotalMb"),
+            termuxDrawOverApps = o.optBoolean("termuxDrawOverApps", false),
+            bridgeApkPath = o.optString("bridgeApkPath", ""),
         )
     }
 
@@ -478,6 +526,89 @@ class TermuxRpcClient(private val serviceProvider: () -> ICmdEntryInterface?) {
             "zcryptWipePeek",
             JSONObject().put("path", path),
         ).map { it.optInt("wiped", 0) }
+
+    suspend fun loadPackageCatalog(force: Boolean = false): Result<PackageCatalogResult> =
+        call("pkgCatalog", JSONObject().put("force", force)).mapCatching { meta ->
+            val path = meta.optString("path", "")
+            val x11Enabled = meta.optBoolean("x11RepoEnabled", false)
+            val instCount = meta.optInt("installedCount", 0)
+            val upgCount = meta.optInt("upgradableCount", 0)
+            val list = ArrayList<MarketPackage>(meta.optInt("totalCount", 512).coerceAtLeast(16))
+            if (path.isNotEmpty()) {
+                val pfd = openFileFd(path)
+                    ?: throw RuntimeException("Could not open package catalog stream")
+                pfd.use { fd ->
+                    java.io.BufferedReader(
+                        java.io.InputStreamReader(java.io.FileInputStream(fd.fileDescriptor), Charsets.UTF_8),
+                        32768,
+                    ).use { br ->
+                        var line = br.readLine()
+                        while (line != null) {
+                            if (line.isNotEmpty()) {
+                                val o = JSONObject(line)
+                                list.add(
+                                    MarketPackage(
+                                        name = o.optString("n"),
+                                        version = o.optString("v"),
+                                        installedVersion = o.optString("iv"),
+                                        repo = o.optString("r", "main"),
+                                        section = o.optString("sc"),
+                                        summary = o.optString("s"),
+                                        description = o.optString("d"),
+                                        homepage = o.optString("h"),
+                                        maintainer = o.optString("m"),
+                                        architecture = o.optString("a"),
+                                        dependsList = o.optString("dpl"),
+                                        sha256 = o.optString("sha"),
+                                        filename = o.optString("fn"),
+                                        downloadSizeBytes = o.optLong("dl", 0L),
+                                        installedSizeKb = o.optLong("is", 0L),
+                                        dependsCount = o.optInt("dp", 0),
+                                        installed = o.optBoolean("in", false),
+                                        upgradable = o.optBoolean("up", false),
+                                    ),
+                                )
+                            }
+                            line = br.readLine()
+                        }
+                    }
+                }
+            }
+            PackageCatalogResult(
+                x11RepoEnabled = x11Enabled,
+                installedCount = instCount,
+                upgradableCount = upgCount,
+                packages = list,
+            )
+        }
+
+    suspend fun startPackageJob(action: String, packages: List<String> = emptyList()): Result<String> =
+        call(
+            "pkgJobStart",
+            JSONObject().put("action", action).put("packages", JSONArray(packages)),
+        ).map { it.optString("jobId") }
+
+    suspend fun pollPackageJob(jobId: String, since: Int): Result<PackageJobPollResult> =
+        call(
+            "pkgJobPoll",
+            JSONObject().put("jobId", jobId).put("since", since),
+        ).map { o ->
+            val arr = o.optJSONArray("lines")
+            val lines = buildList(arr?.length() ?: 0) {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) add(arr.optString(i))
+                }
+            }
+            PackageJobPollResult(
+                running = o.optBoolean("running", false),
+                exitCode = o.optInt("exitCode", -1),
+                totalLines = o.optInt("totalLines", since),
+                lines = lines,
+            )
+        }
+
+    suspend fun cancelPackageJob(jobId: String): Result<Unit> =
+        call("pkgJobCancel", JSONObject().put("jobId", jobId)).map { }
 
     private fun parseZcryptResult(obj: JSONObject): ZcryptResult {
         val errArr = obj.optJSONArray("errors")

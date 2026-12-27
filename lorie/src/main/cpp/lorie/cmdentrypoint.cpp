@@ -36,6 +36,8 @@ extern "C" {
 #include <unistd.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <pthread.h>
+#include <cstdint>
 
 #include "lorie.h"
 
@@ -753,6 +755,25 @@ static void freeStringArray(char **arr, jsize n) {
     free(arr);
 }
 
+static void *reapPtyChild(void *arg) {
+    pid_t pid = (pid_t)(intptr_t)arg;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return nullptr;
+}
+
+static void spawnPtyReaper(pid_t pid) {
+    if (pid <= 0) return;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, 65536);
+        pthread_t tid;
+        pthread_create(&tid, &attr, reapPtyChild, (void *)(intptr_t)pid);
+        pthread_attr_destroy(&attr);
+    }
+}
+
 static jint nativeCreatePty(JNIEnv *env, jclass /*cls*/, jstring jCmd, jstring jCwd,
                             jobjectArray jArgs, jobjectArray jEnv, jint cols, jint rows, jintArray jOutPid) {
     int ptm = open("/dev/ptmx", O_RDWR | O_CLOEXEC);
@@ -810,6 +831,9 @@ static jint nativeCreatePty(JNIEnv *env, jclass /*cls*/, jstring jCmd, jstring j
         sigset_t signals_to_unblock;
         sigfillset(&signals_to_unblock);
         sigprocmask(SIG_UNBLOCK, &signals_to_unblock, nullptr);
+        // Reset signals that nohup/ART may have set to SIG_IGN so interactive shells behave like Termux
+        const int resetSigs[] = { SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGALRM, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU };
+        for (int sig : resetSigs) signal(sig, SIG_DFL);
 
         close(ptm);
         setsid();
@@ -839,6 +863,8 @@ static jint nativeCreatePty(JNIEnv *env, jclass /*cls*/, jstring jCmd, jstring j
     freeStringArray(argvArr, argCount);
     freeStringArray(envpArr, envCount);
 
+    spawnPtyReaper(pid);
+
     if (jOutPid != nullptr && env->GetArrayLength(jOutPid) > 0) {
         jint pidVal = (jint) pid;
         env->SetIntArrayRegion(jOutPid, 0, 1, &pidVal);
@@ -858,8 +884,6 @@ static void nativeKillProcessGroup(JNIEnv * /*env*/, jclass /*cls*/, jint pid) {
     if (pid <= 0) return;
     kill(-pid, SIGHUP);
     kill(pid, SIGHUP);
-    int status = 0;
-    waitpid(pid, &status, WNOHANG);
 }
 
 void registerCmdEntryPointNatives(JNIEnv *env) {

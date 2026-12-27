@@ -20,6 +20,17 @@ if (hostProjects.size() > 1)
 def hostProject = hostProjects[0]
 def hostApplicationId = hostProject.android.defaultConfig.applicationId ?: hostProject.android.namespace
 def aidlHeaders = layout.buildDirectory.dir('generated/aidl_headers').get().asFile
+// Automatically use Termux's native ARM64 clang/LLVM toolchain when building inside Termux;
+// desktop (Linux/macOS/Windows/CI) builds continue using the untouched NDK toolchain.
+def envTermuxPrefix = System.getenv('PREFIX')
+def defaultTermuxPrefix = '/data/data/com.termux/files/usr'
+def detectedTermuxPrefix = [envTermuxPrefix, defaultTermuxPrefix].find { prefix ->
+    prefix != null && new File(prefix + '/bin/clang').isFile() &&
+        (System.getenv('TERMUX_VERSION') != null || new File(prefix + '/lib/libtermux-exec.so').exists())
+}
+def useTermuxToolchain = project.hasProperty('gemuxTermuxToolchain') ?
+    project.property('gemuxTermuxToolchain').toString().toBoolean() : (detectedTermuxPrefix != null)
+def resolvedTermuxPrefix = detectedTermuxPrefix ?: defaultTermuxPrefix
 
 android {
     namespace 'com.termux.x11'
@@ -33,7 +44,14 @@ android {
         buildConfigField "String", "APPLICATION_ID", "\"${hostApplicationId}\""
 
         consumerProguardFiles 'proguard-rules.pro'
-        externalNativeBuild.cmake.arguments "-DLOADER=$rootDir/shell-loader/src/main/c/loader.cpp", "-DAIDL_HEADERS=$aidlHeaders", "-DAPPLICATION_ID=$hostApplicationId"
+        externalNativeBuild {
+            cmake {
+                arguments "-DLOADER=$rootDir/shell-loader/src/main/c/loader.cpp", "-DAIDL_HEADERS=$aidlHeaders", "-DAPPLICATION_ID=$hostApplicationId"
+                if (useTermuxToolchain) {
+                    arguments "-DCMAKE_TOOLCHAIN_FILE=${file('src/main/cpp/termux-toolchain.cmake')}", "-DTERMUX_PREFIX=${resolvedTermuxPrefix}"
+                }
+            }
+        }
     }
 
     compileOptions {
