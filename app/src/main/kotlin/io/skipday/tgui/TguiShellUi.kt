@@ -760,7 +760,7 @@ private fun WindowsTab(
     val presets = remember { listOf(100, 150, 200, 250) }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Window Switcher + Zoom/Mobile Control Strip (opaque, consumes touches)
+        // Slim Top X11 Control Strip (opaque, consumes touches)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -770,86 +770,21 @@ private fun WindowsTab(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (state.windows.isEmpty() && state.tmuxSessions.isEmpty()) {
-                        Text(
-                            text = "X11 READY • NO OPEN WINDOWS",
-                            fontFamily = JetBrainsMonoFont,
-                            fontSize = 10.sp,
-                            letterSpacing = 0.6.sp,
-                            color = p.inkMuted,
-                            modifier = Modifier.padding(horizontal = 4.dp),
-                        )
-                    } else {
-                        state.windows.forEach { win ->
-                            Row(
-                                modifier = Modifier
-                                    .clip(TguiCornerTight)
-                                    .background(p.surfaceSubtle)
-                                    .border(1.dp, p.border, TguiCornerTight)
-                                    .clickable { state.focusWindow(win) }
-                                    .padding(start = 7.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Box(Modifier.size(5.dp).background(p.live))
-                                Text(
-                                    text = win.title,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                                    color = p.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .clip(TguiCornerTight)
-                                        .clickable { state.closeWindow(win) },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        Icons.Outlined.Close,
-                                        contentDescription = "Close",
-                                        tint = p.danger,
-                                        modifier = Modifier.size(12.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        state.tmuxSessions.forEach { sess ->
-                            Row(
-                                modifier = Modifier
-                                    .clip(TguiCornerTight)
-                                    .background(p.surfaceSubtle)
-                                    .border(1.dp, p.border, TguiCornerTight)
-                                    .clickable { state.openTmuxInTerminal(sess) }
-                                    .padding(horizontal = 7.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(Icons.Outlined.Terminal, null, tint = p.accent, modifier = Modifier.size(12.dp))
-                                Text(
-                                    text = "tmux:${sess.name}",
-                                    fontFamily = JetBrainsMonoFont,
-                                    fontSize = 10.sp,
-                                    color = p.ink,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                }
+                Text(
+                    text = if (state.windows.isEmpty()) "X11 ${state.status.display}" else "X11 ${state.status.display} · ${state.windows.size}",
+                    fontFamily = JetBrainsMonoFont,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    letterSpacing = 0.6.sp,
+                    color = p.inkMuted,
+                    modifier = Modifier.weight(1f).padding(start = 4.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
 
                 // Scale & Mobile drawer toggle button with live zoom readout
                 Row(
@@ -1027,6 +962,97 @@ private fun WindowsTab(
                     }
                 },
         )
+
+        // Full-width Bottom Opened App Tab Panel
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(p.surface)
+                .pointerInput(Unit) {},
+        ) {
+            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.border))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (state.windows.isEmpty() && state.tmuxSessions.isEmpty()) {
+                    Text(
+                        text = "X11 READY • NO OPEN WINDOWS",
+                        fontFamily = JetBrainsMonoFont,
+                        fontSize = 10.sp,
+                        letterSpacing = 0.6.sp,
+                        color = p.inkMuted,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                    )
+                } else {
+                    state.windows.forEach { win ->
+                        val isActive = win.isActive
+                        Row(
+                            modifier = Modifier
+                                .clip(TguiCornerTight)
+                                .background(if (isActive) p.accent.copy(alpha = 0.14f) else p.surfaceSubtle)
+                                .border(1.dp, if (isActive) p.accent else p.border, TguiCornerTight)
+                                .clickable { state.focusWindow(win) }
+                                .padding(start = 8.dp, end = 5.dp, top = 5.dp, bottom = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(Modifier.size(5.dp).background(if (isActive) p.accent else p.live))
+                            Text(
+                                text = win.title,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                ),
+                                color = p.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(TguiCornerTight)
+                                    .clickable { state.closeWindow(win) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Close,
+                                    contentDescription = "Close",
+                                    tint = p.danger,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    state.tmuxSessions.forEach { sess ->
+                        Row(
+                            modifier = Modifier
+                                .clip(TguiCornerTight)
+                                .background(p.surfaceSubtle)
+                                .border(1.dp, p.border, TguiCornerTight)
+                                .clickable { state.openTmuxInTerminal(sess) }
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Outlined.Terminal, null, tint = p.accent, modifier = Modifier.size(12.dp))
+                            Text(
+                                text = "tmux:${sess.name}",
+                                fontFamily = JetBrainsMonoFont,
+                                fontSize = 10.sp,
+                                color = p.ink,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

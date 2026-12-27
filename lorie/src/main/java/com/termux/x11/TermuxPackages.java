@@ -414,4 +414,46 @@ final class TermuxPackages {
     static JSONObject handlePkgJobCancel(JSONObject req) throws Exception {
         return TermuxPkgJobRunner.handlePkgJobCancel(req);
     }
+
+    static JSONObject handlePkgBinary(JSONObject req) throws Exception {
+        String name = req.optString("name", "").trim();
+        if (name.isEmpty()) return err("Missing package name");
+        String prefix = prefixDir();
+        String binPrefix = prefix + "/bin/";
+        List<String> bins = new ArrayList<>();
+        File listFile = new File(prefix + "/var/lib/dpkg/info/" + name + ".list");
+        if (listFile.isFile() && listFile.canRead()) {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(listFile), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.startsWith(binPrefix)) {
+                        String rel = line.substring(binPrefix.length());
+                        if (!rel.isEmpty() && !rel.contains("/")) {
+                            File f = new File(line);
+                            if (f.isFile() && f.canExecute()) {
+                                bins.add(rel);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        String chosen = name;
+        if (bins.contains(name)) {
+            chosen = name;
+        } else if (!bins.isEmpty()) {
+            Collections.sort(bins, (a, b) -> {
+                boolean aCfg = a.endsWith("-config") || a.endsWith("d");
+                boolean bCfg = b.endsWith("-config") || b.endsWith("d");
+                if (aCfg != bCfg) return aCfg ? 1 : -1;
+                int lenCmp = Integer.compare(a.length(), b.length());
+                return lenCmp != 0 ? lenCmp : a.compareTo(b);
+            });
+            chosen = bins.get(0);
+        }
+        JSONObject res = new JSONObject();
+        res.put("ok", true);
+        res.put("binary", chosen);
+        return res;
+    }
 }

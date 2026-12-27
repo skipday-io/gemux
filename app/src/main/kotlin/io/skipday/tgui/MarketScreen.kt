@@ -314,15 +314,10 @@ fun MarketContent(state: TguiState) {
                                 anyJobRunning = state.activePkgJob?.running == true,
                                 onClick = { selectedPkg = pkg },
                                 onQuickAction = {
-                                    val action = when {
-                                        pkg.upgradable -> "upgrade"
-                                        !pkg.installed -> "install"
-                                        else -> null
-                                    }
-                                    if (action != null) {
-                                        state.runPackageAction(action, listOf(pkg.name))
-                                    } else {
-                                        selectedPkg = pkg
+                                    when {
+                                        pkg.upgradable -> state.runPackageAction("upgrade", listOf(pkg.name))
+                                        !pkg.installed -> state.runPackageAction("install", listOf(pkg.name))
+                                        else -> state.launchMarketPackage(pkg)
                                     }
                                 },
                             )
@@ -445,7 +440,7 @@ private fun MarketPackageRow(
         val pillText = when {
             busy -> "..."
             pkg.upgradable -> "UPDATE"
-            pkg.installed -> "INSTALLED"
+            pkg.installed -> "OPEN"
             else -> "GET"
         }
         val pillBg = when {

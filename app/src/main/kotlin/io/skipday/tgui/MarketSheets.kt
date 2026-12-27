@@ -55,10 +55,7 @@ internal fun MarketPackageDetailSheet(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val matchingDesktopApp = remember(pkg.name, state.apps) {
-        state.apps.firstOrNull {
-            it.id.equals(pkg.name, ignoreCase = true) ||
-                it.name.equals(pkg.name, ignoreCase = true)
-        }
+        state.findDesktopAppForPackage(pkg.name)
     }
     val jobRunning = state.activePkgJob?.running == true
     val hasHomepage = pkg.homepage.startsWith("http://") || pkg.homepage.startsWith("https://")
@@ -332,6 +329,17 @@ internal fun MarketPackageDetailSheet(
                         onClick = {
                             onDismiss()
                             state.launchApp(matchingDesktopApp)
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    TguiButton(
+                        text = "Open in Terminal",
+                        icon = Icons.Outlined.Terminal,
+                        accent = true,
+                        onClick = {
+                            onDismiss()
+                            state.launchMarketPackage(pkg)
                         },
                         modifier = Modifier.weight(1f),
                     )

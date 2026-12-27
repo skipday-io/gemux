@@ -36,6 +36,7 @@ class TguiTerminalSession(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val writeExecutor = Executors.newSingleThreadExecutor()
     private val closed = AtomicBoolean(false)
+    val isOpen: Boolean get() = !closed.get()
     private val dirtyScheduled = AtomicBoolean(false)
     private val lastBellAtMs = AtomicLong(0L)
     val lock = Any()

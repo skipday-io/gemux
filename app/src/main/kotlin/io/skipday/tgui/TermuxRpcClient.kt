@@ -40,6 +40,7 @@ data class XWindowInfo(
     val desktop: Int,
     val pid: Int,
     val title: String,
+    val isActive: Boolean = false,
 )
 
 data class TmuxSession(
@@ -251,15 +252,22 @@ class TermuxRpcClient(private val serviceProvider: () -> ICmdEntryInterface?) {
 
     suspend fun listWindows(): Result<List<XWindowInfo>> = call("listWindows").map { o ->
         val arr = o.optJSONArray("windows") ?: return@map emptyList()
+        val activeNorm = o.optString("activeId", "")
+            .lowercase(java.util.Locale.ROOT)
+            .removePrefix("0x")
+            .trimStart('0')
         buildList(arr.length()) {
             for (i in 0 until arr.length()) {
                 val w = arr.getJSONObject(i)
+                val wid = w.optString("id")
+                val norm = wid.lowercase(java.util.Locale.ROOT).removePrefix("0x").trimStart('0')
                 add(
                     XWindowInfo(
-                        id = w.optString("id"),
+                        id = wid,
                         desktop = w.optInt("desktop"),
                         pid = w.optInt("pid"),
                         title = w.optString("title", "Untitled"),
+                        isActive = activeNorm.isNotEmpty() && norm == activeNorm,
                     )
                 )
             }
@@ -609,6 +617,9 @@ class TermuxRpcClient(private val serviceProvider: () -> ICmdEntryInterface?) {
 
     suspend fun cancelPackageJob(jobId: String): Result<Unit> =
         call("pkgJobCancel", JSONObject().put("jobId", jobId)).map { }
+
+    suspend fun resolvePackageBinary(name: String): Result<String> =
+        call("pkgBinary", JSONObject().put("name", name)).map { it.optString("binary", name) }
 
     private fun parseZcryptResult(obj: JSONObject): ZcryptResult {
         val errArr = obj.optJSONArray("errors")

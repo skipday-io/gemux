@@ -23,6 +23,7 @@ class TguiActivity : MainActivity() {
     private lateinit var shellState: TguiState
     private var lastViewportRect: Rect? = null
     private var lastViewportEmbedded: Boolean = false
+    private var pendingViewportRunnable: Runnable? = null
     private var screenOffReceiverRegistered: Boolean = false
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -112,6 +113,9 @@ class TguiActivity : MainActivity() {
         frame.setPadding(0, 0, 0, 0)
         parent?.setPadding(0, 0, 0, 0)
 
+        pendingViewportRunnable?.let { frame.removeCallbacks(it) }
+        pendingViewportRunnable = null
+
         if (rect == null) {
             if (!lastViewportEmbedded) return
             lastViewportEmbedded = false
@@ -140,19 +144,32 @@ class TguiActivity : MainActivity() {
         val localRect = Rect(localLeft, localTop, localLeft + rect.width(), localTop + rect.height())
 
         if (lastViewportEmbedded && lastViewportRect == localRect) return
-        lastViewportEmbedded = true
-        lastViewportRect = Rect(localRect)
+        val wasAlreadyEmbedded = lastViewportEmbedded
 
-        val lp = FrameLayout.LayoutParams(localRect.width(), localRect.height()).apply {
-            leftMargin = localRect.left
-            topMargin = localRect.top
+        val applyLayout = Runnable {
+            pendingViewportRunnable = null
+            lastViewportEmbedded = true
+            lastViewportRect = Rect(localRect)
+            val lp = FrameLayout.LayoutParams(localRect.width(), localRect.height()).apply {
+                leftMargin = localRect.left
+                topMargin = localRect.top
+            }
+            frame.layoutParams = lp
+            frame.requestLayout()
+            frame.post {
+                lorieView?.setContentInsets(0, 0, 0, 0)
+                lorieView?.setObscuredBottom(0)
+                lorieView?.triggerCallback()
+            }
         }
-        frame.layoutParams = lp
-        frame.requestLayout()
-        frame.post {
-            lorieView?.setContentInsets(0, 0, 0, 0)
-            lorieView?.setObscuredBottom(0)
-            lorieView?.triggerCallback()
+
+        // Apply immediately on first embed; debounce subsequent resizes (e.g. IME keyboard or
+        // scale drawer animations) so LorieView / X11 RandR doesn't blink on every frame.
+        if (!wasAlreadyEmbedded) {
+            applyLayout.run()
+        } else {
+            pendingViewportRunnable = applyLayout
+            frame.postDelayed(applyLayout, 180L)
         }
     }
 

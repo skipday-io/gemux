@@ -58,7 +58,7 @@ final class TermuxBridge {
             "256x256", "128x128", "96x96", "64x64", "48x48", "32x32"
     };
     private static final Pattern WIN_LINE =
-            Pattern.compile("^(0x[0-9a-fA-F]+)\\s+(-?\\d+)\\s+(\\d+)\\s+(\\S+)\\s+(.*)$");
+            Pattern.compile("^(0x[0-9a-fA-F]+)\\s+(-?\\d+)\\s+(\\d+)\\s+(.*)$");
     private static final Pattern HEX_ID = Pattern.compile("^0x[0-9a-fA-F]+$");
 
     private static String envOr(String key, String fallback) {
@@ -94,7 +94,7 @@ final class TermuxBridge {
                 case "listWindows":
                     return handleListWindows().toString();
                 case "focusWindow":
-                    return handleWindowAction(req, "-ia").toString();
+                    return handleFocusWindow(req).toString();
                 case "closeWindow":
                     return handleWindowAction(req, "-ic").toString();
                 case "listTmux":
@@ -151,6 +151,8 @@ final class TermuxBridge {
                     return TermuxPackages.handlePkgJobPoll(req).toString();
                 case "pkgJobCancel":
                     return TermuxPackages.handlePkgJobCancel(req).toString();
+                case "pkgBinary":
+                    return TermuxPackages.handlePkgBinary(req).toString();
                 default:
                     return err("Unknown action: " + action).toString();
             }
@@ -287,6 +289,31 @@ final class TermuxBridge {
         env.put("HOME", homeDir());
         env.put("PREFIX", prefixDir());
         env.put("DISPLAY", displayName());
+        env.put("GDK_BACKEND", "x11");
+        env.put("QT_QPA_PLATFORM", "xcb");
+        // Propagate GEMUX light/dark theme to GTK3/GTK4/libadwaita apps
+        env.put("GTK_THEME", sDarkTheme ? "Adwaita:dark" : "Adwaita");
+        env.put("GTK_APPLICATION_PREFER_DARK_THEME", sDarkTheme ? "1" : "0");
+        env.put("ADW_DEBUG_COLOR_SCHEME", sDarkTheme ? "prefer-dark" : "default");
+        if (sMobileMode) {
+            env.put("QT_QUICK_CONTROLS_MOBILE", "1");
+            env.put("QT_AUTO_SCREEN_SCALE_FACTOR", "1");
+            env.put("GTK_OVERLAY_SCROLLING", "1");
+            env.put("GDK_CORE_DEVICE_EVENTS", "1");
+            env.put("MOZ_USE_XINPUT2", "1");
+        }
+        if (!cmd.isEmpty()) {
+            String binLower = cmd.get(0).toLowerCase(Locale.ROOT);
+            if (binLower.contains("firefox") || binLower.contains("librewolf") || binLower.contains("waterfox")) {
+                // Force software GL/WebRender on Termux-X11 (prevents blank black window when EGL/DRI3 is absent)
+                env.put("LIBGL_ALWAYS_SOFTWARE", "1");
+                env.put("MOZ_X11_EGL", "0");
+                env.put("MOZ_ACCELERATED", "0");
+                env.put("MOZ_DISABLE_CONTENT_SANDBOX", "1");
+                env.put("MOZ_DISABLE_RDD_SANDBOX", "1");
+                env.put("MOZ_FAKE_NO_SANDBOX", "1");
+            }
+        }
         String curPath = env.get("PATH");
         String prefixBin = prefixDir() + "/bin";
         if (curPath == null || !curPath.contains(prefixBin)) {
@@ -522,12 +549,14 @@ final class TermuxBridge {
         ensureWindowManager();
         List<String> tokens = new ArrayList<>(splitCommand(found.getString("exec")));
         if (tokens.isEmpty()) return err("Empty Exec command");
-        if (sMobileMode) {
-            String binLower = tokens.get(0).toLowerCase(Locale.ROOT);
-            if ((binLower.contains("chromium") || binLower.contains("chrome") || binLower.contains("electron") || binLower.endsWith("/code") || binLower.equals("code"))
-                    && !tokens.contains("--touch-events=enabled")) {
-                tokens.add("--touch-events=enabled");
-            }
+        String binLower = tokens.get(0).toLowerCase(Locale.ROOT);
+        boolean isChromiumLike = binLower.contains("chromium") || binLower.contains("chrome")
+                || binLower.contains("electron") || binLower.endsWith("/code") || binLower.equals("code");
+        if (sMobileMode && isChromiumLike && !tokens.contains("--touch-events=enabled")) {
+            tokens.add("--touch-events=enabled");
+        }
+        if (sDarkTheme && isChromiumLike && !tokens.contains("--force-dark-mode")) {
+            tokens.add("--force-dark-mode");
         }
         spawnDetached(tokens, homeDir());
 
@@ -536,37 +565,193 @@ final class TermuxBridge {
         return res;
     }
 
+    private static String normalizeWinId(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        if (t.isEmpty()) return "";
+        try {
+            long val = t.startsWith("0x") || t.startsWith("0X")
+                    ? Long.parseUnsignedLong(t.substring(2), 16)
+                    : Long.parseUnsignedLong(t, 10);
+            if (val == 0L) return "";
+            return "0x" + Long.toHexString(val);
+        } catch (Throwable ignored) {
+            return t.toLowerCase(Locale.ROOT);
+        }
+    }
+
+    private static String extractXpropQuoted(String line) {
+        int q1 = line.indexOf('"');
+        int q2 = line.lastIndexOf('"');
+        if (q1 >= 0 && q2 > q1) {
+            return line.substring(q1 + 1, q2).replace("\\\"", "\"").trim();
+        }
+        return "";
+    }
+
     private static JSONObject handleListWindows() throws Exception {
         JSONObject res = ok();
         JSONArray arr = new JSONArray();
-        if (!cmdExists("wmctrl")) {
+        boolean hasXprop = cmdExists("xprop");
+        boolean hasXdotool = cmdExists("xdotool");
+        boolean hasWmctrl = cmdExists("wmctrl");
+        if (!hasXprop && !hasXdotool && !hasWmctrl) {
             res.put("available", false);
             res.put("windows", arr);
             return res;
         }
         res.put("available", true);
-        try {
-            String out = runCmd(2500, prefixDir() + "/bin/wmctrl", "-lp");
-            for (String line : out.split("\\r?\\n")) {
-                Matcher m = WIN_LINE.matcher(line.trim());
-                if (m.matches()) {
+        java.util.LinkedHashSet<String> seenIds = new java.util.LinkedHashSet<>();
+
+        // 1. Primary: EWMH _NET_CLIENT_LIST via xprop (reliable for Thunar/GTK/Qt under Openbox
+        //    where wmctrl -lp can return empty output).
+        if (hasXprop) {
+            try {
+                String out = runCmd(2000, prefixDir() + "/bin/xprop", "-root", "_NET_CLIENT_LIST");
+                Matcher m = Pattern.compile("(0x[0-9a-fA-F]+)").matcher(out);
+                while (m.find()) {
+                    String wid = normalizeWinId(m.group(1));
+                    if (wid.isEmpty() || !seenIds.add(wid)) continue;
+                    String title = "";
+                    int pid = 0;
+                    boolean skipType = false;
+                    try {
+                        String props = runCmd(1500, prefixDir() + "/bin/xprop", "-id", wid,
+                                "_NET_WM_WINDOW_TYPE", "_NET_WM_NAME", "WM_NAME", "_NET_WM_PID");
+                        String netName = "";
+                        String wmName = "";
+                        for (String pl : props.split("\\r?\\n")) {
+                            if (pl.startsWith("_NET_WM_WINDOW_TYPE")) {
+                                if (pl.contains("_NET_WM_WINDOW_TYPE_DESKTOP")
+                                        || pl.contains("_NET_WM_WINDOW_TYPE_DOCK")) {
+                                    skipType = true;
+                                }
+                            } else if (pl.startsWith("_NET_WM_NAME")) {
+                                netName = extractXpropQuoted(pl);
+                            } else if (pl.startsWith("WM_NAME")) {
+                                wmName = extractXpropQuoted(pl);
+                            } else if (pl.startsWith("_NET_WM_PID")) {
+                                Matcher pm = Pattern.compile("=\\s*(\\d+)").matcher(pl);
+                                if (pm.find()) pid = Integer.parseInt(pm.group(1));
+                            }
+                        }
+                        title = !netName.isEmpty() ? netName : wmName;
+                    } catch (Throwable ignored) {}
+                    if (skipType) continue;
+                    if (title.isEmpty() && hasXdotool) {
+                        try { title = runCmd(1000, prefixDir() + "/bin/xdotool", "getwindowname", wid).trim(); } catch (Throwable ignored) {}
+                    }
                     JSONObject w = new JSONObject();
-                    w.put("id", m.group(1));
-                    w.put("desktop", Integer.parseInt(m.group(2)));
-                    w.put("pid", Integer.parseInt(m.group(3)));
-                    w.put("title", m.group(5) != null && !m.group(5).isEmpty() ? m.group(5) : "Untitled");
+                    w.put("id", wid);
+                    w.put("desktop", 0);
+                    w.put("pid", pid);
+                    w.put("title", !title.isEmpty() ? title : "Untitled");
                     arr.put(w);
                 }
+            } catch (Throwable ignored) {}
+        }
+
+        // 2. Secondary: wmctrl -lp for any windows not already captured
+        if (hasWmctrl) {
+            try {
+                String localHost = "";
+                try { localHost = java.net.InetAddress.getLocalHost().getHostName(); } catch (Throwable ignored) {}
+                String out = runCmd(2500, prefixDir() + "/bin/wmctrl", "-lp");
+                for (String line : out.split("\\r?\\n")) {
+                    Matcher m = WIN_LINE.matcher(line.trim());
+                    if (m.matches()) {
+                        String wid = normalizeWinId(m.group(1));
+                        if (wid.isEmpty() || !seenIds.add(wid)) continue;
+                        String rest = m.group(4) != null ? m.group(4).trim() : "";
+                        String title = rest;
+                        int sp = rest.indexOf(' ');
+                        if (sp > 0) {
+                            String first = rest.substring(0, sp);
+                            if ("N/A".equals(first) || "localhost".equalsIgnoreCase(first)
+                                    || (!localHost.isEmpty() && localHost.equalsIgnoreCase(first))) {
+                                title = rest.substring(sp + 1).trim();
+                            }
+                        }
+                        if (title.isEmpty() && hasXdotool) {
+                            try { title = runCmd(1000, prefixDir() + "/bin/xdotool", "getwindowname", wid).trim(); } catch (Throwable ignored) {}
+                        }
+                        JSONObject w = new JSONObject();
+                        w.put("id", wid);
+                        w.put("desktop", Integer.parseInt(m.group(2)));
+                        w.put("pid", Integer.parseInt(m.group(3)));
+                        w.put("title", !title.isEmpty() ? title : "Untitled");
+                        arr.put(w);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        // 3. Tertiary fallback: xdotool visible named windows if both EWMH list & wmctrl returned none
+        if (arr.length() == 0 && hasXdotool) {
+            try {
+                String out = runCmd(2000, prefixDir() + "/bin/xdotool", "search", "--onlyvisible", "--name", ".");
+                for (String line : out.split("\\r?\\n")) {
+                    String wid = normalizeWinId(line);
+                    if (wid.isEmpty() || !seenIds.add(wid)) continue;
+                    String title = "";
+                    try { title = runCmd(1000, prefixDir() + "/bin/xdotool", "getwindowname", wid).trim(); } catch (Throwable ignored) {}
+                    if (title.isEmpty()) continue;
+                    JSONObject w = new JSONObject();
+                    w.put("id", wid);
+                    w.put("desktop", 0);
+                    w.put("pid", 0);
+                    w.put("title", title);
+                    arr.put(w);
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        String activeId = "";
+        try {
+            if (hasXprop) {
+                String out = runCmd(1500, prefixDir() + "/bin/xprop", "-root", "_NET_ACTIVE_WINDOW");
+                Matcher am = Pattern.compile("(0x[0-9a-fA-F]+)").matcher(out);
+                if (am.find()) activeId = normalizeWinId(am.group(1));
+            } else if (hasXdotool) {
+                String out = runCmd(1500, prefixDir() + "/bin/xdotool", "getactivewindow").trim();
+                if (!out.isEmpty()) activeId = normalizeWinId(out);
             }
         } catch (Throwable ignored) {}
+        res.put("activeId", activeId);
         res.put("windows", arr);
         return res;
+    }
+
+    private static JSONObject handleFocusWindow(JSONObject req) throws Exception {
+        String id = req.optString("id", "");
+        if (!HEX_ID.matcher(id).matches()) return err("Invalid window id");
+        // 1. Ensure window is not iconified/hidden
+        if (cmdExists("wmctrl")) {
+            try { runCmd(1500, prefixDir() + "/bin/wmctrl", "-i", "-r", id, "-b", "remove,hidden"); } catch (Throwable ignored) {}
+        }
+        // 2. Map, raise, and activate via xdotool (reliable under Openbox even for maximized windows)
+        if (cmdExists("xdotool")) {
+            try { runCmd(1500, prefixDir() + "/bin/xdotool", "windowmap", id); } catch (Throwable ignored) {}
+            try { runCmd(1500, prefixDir() + "/bin/xdotool", "windowraise", id); } catch (Throwable ignored) {}
+            try { runCmd(1500, prefixDir() + "/bin/xdotool", "windowactivate", "--sync", id); } catch (Throwable ignored) {}
+        }
+        // 3. Also bring to current desktop & activate via wmctrl
+        if (cmdExists("wmctrl")) {
+            try { runCmd(1500, prefixDir() + "/bin/wmctrl", "-i", "-R", id); } catch (Throwable ignored) {}
+            try { runCmd(1500, prefixDir() + "/bin/wmctrl", "-i", "-a", id); } catch (Throwable ignored) {}
+        }
+        return ok();
     }
 
     private static JSONObject handleWindowAction(JSONObject req, String flag) throws Exception {
         String id = req.optString("id", "");
         if (!HEX_ID.matcher(id).matches()) return err("Invalid window id");
-        runCmd(2500, prefixDir() + "/bin/wmctrl", flag, id);
+        if ("-ic".equals(flag) && cmdExists("xdotool")) {
+            try { runCmd(2000, prefixDir() + "/bin/xdotool", "windowclose", id); } catch (Throwable ignored) {}
+        }
+        if (cmdExists("wmctrl")) {
+            try { runCmd(2500, prefixDir() + "/bin/wmctrl", flag, id); } catch (Throwable ignored) {}
+        }
         return ok();
     }
 
@@ -1492,6 +1677,7 @@ final class TermuxBridge {
     }
 
     private static volatile boolean sMobileMode = true;
+    private static volatile boolean sDarkTheme = true;
 
     private static JSONObject handleSetMobileMode(JSONObject req) throws Exception {
         boolean enabled = req.optBoolean("enabled", true);
@@ -1521,6 +1707,7 @@ final class TermuxBridge {
 
     private static JSONObject handleSetX11Theme(JSONObject req) throws Exception {
         boolean dark = req.optBoolean("dark", true);
+        sDarkTheme = dark;
         String bgHex = dark ? "#0E0F11" : "#F2F1EC";
         int bgPixel = dark ? 0x0E0F11 : 0xF2F1EC;
         String gtkTheme = dark ? "Adwaita-dark" : "Adwaita";

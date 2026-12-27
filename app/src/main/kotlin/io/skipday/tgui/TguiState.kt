@@ -515,10 +515,13 @@ class TguiState(
     }
 
     fun focusWindow(win: XWindowInfo) {
+        windows = windows.map { it.copy(isActive = it.id == win.id) }
         scope.launch {
             rpc.focusWindow(win.id)
                 .onSuccess {
                     activeTab = ShellTab.WINDOWS
+                    delay(150)
+                    refreshWindows()
                 }
                 .onFailure { showToast(it.message ?: "Focus failed") }
         }
@@ -1026,6 +1029,70 @@ class TguiState(
     fun openBuiltInTerminalAt(cwd: String) {
         activeTab = ShellTab.TERMINAL
         openNewTerminal(cwd)
+    }
+
+    fun findDesktopAppForPackage(pkgName: String): DesktopApp? {
+        val lower = pkgName.lowercase(java.util.Locale.ROOT)
+        return apps.firstOrNull { app ->
+            app.id.equals(lower, ignoreCase = true) ||
+                app.name.equals(lower, ignoreCase = true) ||
+                app.exec.substringBefore(' ').substringAfterLast('/').equals(lower, ignoreCase = true)
+        }
+    }
+
+    fun launchMarketPackage(pkg: MarketPackage) {
+        val desktopApp = findDesktopAppForPackage(pkg.name)
+        if (desktopApp != null) {
+            launchApp(desktopApp)
+            return
+        }
+        // Terminal / CLI package: switch to Terminal, reuse a standby session or open a new one,
+        // and pre-fill the command without pressing Enter so the user can review or add args.
+        activeTab = ShellTab.TERMINAL
+        scope.launch {
+            val bin = rpc.resolvePackageBinary(pkg.name).getOrDefault(pkg.name).ifBlank { pkg.name }
+            val cmdText = "$bin "
+            val standby = terminalSessions.firstOrNull { it.id == activeTerminalId && it.isOpen }
+                ?: terminalSessions.firstOrNull { it.isOpen }
+            if (standby != null) {
+                activeTerminalId = standby.id
+                terminalRenderTick++
+                standby.sendText(cmdText)
+                showToast("Ready in terminal: $bin")
+            } else if (connected && !openingTerminal) {
+                openingTerminal = true
+                rpc.openTerminal(status.home, 80, 24)
+                    .onSuccess { opened ->
+                        val id = TguiTerminalSession.nextId()
+                        val session = TguiTerminalSession(
+                            id = id,
+                            pid = opened.pid,
+                            shellName = opened.shell,
+                            initialCwd = opened.cwd,
+                            pfd = opened.pfd,
+                            rpc = rpc,
+                            cols = 80,
+                            rows = 24,
+                            onDirty = { terminalRenderTick++ },
+                            onTitleChanged = { terminalRenderTick++ },
+                            onExited = { terminalRenderTick++ },
+                            onCopyToClipboard = { text -> copyToSystemClipboard(text, "Copied via OSC 52") },
+                            onBell = { triggerTerminalBell() },
+                        )
+                        terminalSessions.add(session)
+                        activeTerminalId = id
+                        terminalRenderTick++
+                        openingTerminal = false
+                        delay(550)
+                        session.sendText(cmdText)
+                        showToast("Ready in terminal: $bin")
+                    }
+                    .onFailure { err ->
+                        openingTerminal = false
+                        showToast(err.message ?: "Could not start terminal")
+                    }
+            }
+        }
     }
 
     fun closeTerminalSession(id: String) {
